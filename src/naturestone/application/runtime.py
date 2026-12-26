@@ -1,0 +1,40 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from ..config import Settings
+from ..infrastructure.ai_gateway import MultimodalGateway
+from ..infrastructure.repository import ArtifactStore, Repository
+from .assistant import AssistantService
+from .delivery import DeliveryService
+from .planner import PlanningService
+from .review import ReviewService
+from .slabs import SlabService
+
+
+@dataclass
+class Runtime:
+    settings: Settings
+    repo: Repository
+    artifacts: ArtifactStore
+    review: ReviewService
+    slabs: SlabService
+    planner: PlanningService
+    delivery: DeliveryService
+    assistant: AssistantService
+
+    @classmethod
+    def create(cls, settings: Settings, gateway: MultimodalGateway | None = None) -> "Runtime":
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        repo = Repository(settings.data_dir / "naturestone.sqlite3")
+        artifacts = ArtifactStore(settings.data_dir / "artifacts")
+        review = ReviewService(repo, artifacts)
+        slabs = SlabService(repo)
+        planner = PlanningService(repo)
+        delivery = DeliveryService(repo, artifacts, planner)
+        assistant = AssistantService(repo, artifacts, gateway or MultimodalGateway(settings), planner)
+        return cls(settings, repo, artifacts, review, slabs, planner, delivery, assistant)
+
+    def close(self) -> None:
+        self.repo.close()
+

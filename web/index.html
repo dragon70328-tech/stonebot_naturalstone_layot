@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NatureStone · 天然石材审图与排板</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="NatureStone 首页">
+      <span class="brand-mark"><i></i><i></i><i></i><i></i></span>
+      <span><strong>NatureStone</strong><small>天然石材审图与排板</small></span>
+    </a>
+    <div class="top-actions">
+      <label class="project-picker"><span>当前项目</span><select id="projectSelect"><option value="">尚未选择</option></select></label>
+      <span id="aiBadge" class="status-pill"><i></i><span>检查模型状态</span></span>
+      <button class="button ghost" id="newProjectBtn">＋ 新建项目</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="welcome" class="welcome hidden">
+      <div class="welcome-copy">
+        <span class="eyebrow">从一张图纸，到一块可加工的大板</span>
+        <h1>让审图有据可查，<br>让每一道纹理各得其所。</h1>
+        <p>系统负责几何、规则、避让与回读；多模态模型负责看图、理解和解释。关键确认始终由人完成。</p>
+        <button class="button primary large" id="welcomeCreate">建立第一个项目</button>
+      </div>
+      <div class="stone-art" aria-hidden="true">
+        <div class="slab-card one"><span>01</span><b></b><b></b><b></b></div>
+        <div class="slab-card two"><span>02</span><b></b><b></b></div>
+        <div class="origin-chip">整数微米 · 可回读 · 可追溯</div>
+      </div>
+    </section>
+
+    <section id="projectView" class="hidden">
+      <div class="project-heading">
+        <div><span class="eyebrow">项目工作台</span><h1 id="projectName"></h1><p id="projectDescription"></p></div>
+        <div class="flow-steps" id="flowSteps" aria-label="项目进度"></div>
+      </div>
+
+      <div class="workspace-grid">
+        <div class="main-column">
+          <section class="panel" id="drawingPanel">
+            <div class="panel-head"><div><span class="step-no">01</span><h2>图纸接收与审图</h2></div><label class="button secondary upload">上传 DXF / PDF<input id="drawingFile" type="file" accept=".dxf,.pdf"></label></div>
+            <p class="hint">DXF 实体直接成为几何候选；曲线和未闭合轮廓会阻塞确认并保留证据。PDF 文字先作为视觉观察候选。</p>
+            <div id="partsList" class="item-list empty-state">还没有图纸。上传一份 DXF 或 PDF 开始。</div>
+          </section>
+
+          <section class="panel" id="slabPanel">
+            <div class="panel-head"><div><span class="step-no">02</span><h2>天然大板建档</h2></div><button class="button secondary" id="toggleSlabForm">＋ 录入大板</button></div>
+            <form id="slabForm" class="inline-form hidden">
+              <label>板号<input id="slabLabel" value="A01" required maxlength="30"></label>
+              <label>宽 mm<input id="slabWidth" type="number" value="1800" min="50" step="1" required></label>
+              <label>高 mm<input id="slabHeight" type="number" value="900" min="50" step="1" required></label>
+              <label>纹理角度 °<input id="veinAngle" type="number" value="20" min="-180" max="180"></label>
+              <label>纹理强度<input id="veinStrength" type="number" value="0.8" min="0" max="1" step="0.1"></label>
+              <label>色差波动<input id="colorVar" type="number" value="0.1" min="0" max="1" step="0.1"></label>
+              <label>L*<input id="labL" type="number" value="62" min="0" max="100" step="0.1"></label>
+              <label>a*<input id="labA" type="number" value="3" min="-100" max="100" step="0.1"></label>
+              <label>b*<input id="labB" type="number" value="5" min="-100" max="100" step="0.1"></label>
+              <button class="button primary" type="submit">保存为已标定草稿</button>
+            </form>
+            <div id="slabsList" class="slab-grid"></div>
+          </section>
+
+          <section class="panel" id="layoutPanel">
+            <div class="panel-head"><div><span class="step-no">03</span><h2>效果排板与定稿</h2></div><div class="strategy-group"><button class="chip" data-strategy="yield">出材优先</button><button class="chip active" data-strategy="balanced">均衡</button><button class="chip" data-strategy="effect">效果优先</button></div></div>
+            <div id="planArea" class="empty-state">确认零件与大板后，生成一份可复核的排板方案。</div>
+          </section>
+        </div>
+
+        <aside class="assistant-panel" id="assistantPanel">
+          <div class="assistant-head"><div class="ai-orb"><span></span></div><div><h2>项目助手</h2><p id="assistantStatus">检查模型连接…</p></div></div>
+          <div id="assistantMessages" class="messages"><div class="message assistant">我会读取项目里的已确认零件、大板和方案。你可以问审图依据，也可以说“更重视连纹、尽量少用板”。所有业务调整都会先给你看草案。</div></div>
+          <form id="chatForm" class="composer"><textarea id="chatInput" rows="2" placeholder="例如：客厅优先连纹，出材也别太低…"></textarea><button class="button send" aria-label="发送">↑</button></form>
+          <p class="disclaimer">模型只提出候选与操作草案；不能确认尺寸、瑕疵、审图或定稿。</p>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="projectDialog">
+    <form method="dialog" id="projectForm">
+      <span class="eyebrow">新项目</span><h2>为一批石材建立独立档案</h2>
+      <label>项目名称<input id="newProjectName" required maxlength="120" placeholder="例如：悦府顶层 · 公共区域"></label>
+      <label>说明<input id="newProjectDescription" maxlength="300" placeholder="部位、客户或交付批次（可选）"></label>
+      <div class="dialog-actions"><button value="cancel" class="button ghost">取消</button><button type="submit" value="default" class="button primary" id="submitProject">创建项目</button></div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status"></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>
+

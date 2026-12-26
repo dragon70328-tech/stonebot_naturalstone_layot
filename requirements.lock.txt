@@ -1,0 +1,22 @@
+# 本机已验证组合：依赖来自已有本地环境，不访问外部包索引。
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.15.1
+click==8.5.0
+ezdxf==1.4.4
+fastapi==0.143.0
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.20
+numpy==2.2.6
+Pillow==12.3.0
+pydantic==2.14.1
+pydantic_core==2.50.1
+pymupdf==1.28.2
+shapely==2.1.2
+starlette==1.7.0
+typing-inspection==0.4.4
+typing_extensions==4.16.0
+uvicorn==0.54.0
+
