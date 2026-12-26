@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>NatureStone · 天然石材审图与排板</title>
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/scan_cleanup.css">
 </head>
 <body>
   <header class="topbar">
@@ -48,8 +49,29 @@
             <div id="partsList" class="item-list empty-state">还没有图纸。上传一份 DXF 或 PDF 开始。</div>
           </section>
 
+          <section class="panel" id="scanCleanupPanel">
+            <div class="panel-head">
+              <div><span class="step-no">02</span><h2>大板扫描资料清理</h2><span class="cleanup-pre-tag">排板前置 · 独立存档</span></div>
+              <label class="button secondary upload">＋ 上传大板扫描<input id="scanCleanupFile" type="file" accept=".jpg,.jpeg,.png,image/jpeg,image/png"></label>
+            </div>
+            <p class="hint">先保留原始扫描，再识别准确尺寸与真实轮廓。轮廓识别后可用彩色标记笔人工标出瑕疵；Lab 底色差异先生成半透明复核色，人工确认后记录并默认隐藏，不写入最终取纹底图。所有图层保持原始像素尺寸。</p>
+            <details class="cleanup-calibration">
+              <summary>扫描标定参数 <span>189 号实物标尺已预填；新材料按实物刻度核对后修改</span></summary>
+              <div class="cleanup-calibration-grid">
+                <label>每格像素 px<input id="cleanupPixelsPerTick" type="number" value="10.5144" step="0.0001" min="0.0001"></label>
+                <label>水平零点 x px<input id="cleanupOriginX" type="number" value="36.69881994" step="0.01"></label>
+                <label>竖向零点 y px<input id="cleanupOriginY" type="number" value="1241.6519432" step="0.01"></label>
+                <label>灰度阈值<input id="cleanupThreshold" type="number" value="128" min="1" max="254"></label>
+                <label>轮廓简化 px<input id="cleanupSimplify" type="number" value="0.25" min="0" max="10" step="0.05"></label>
+                <span class="cleanup-calibration-note">每格对应实物 20 mm。非 189 的扫描须按自身刻度提供每格像素与零点；也可由 API 传入每像素毫米数。</span>
+              </div>
+            </details>
+            <div id="cleanupList" class="cleanup-list empty-state">还没有扫描清理档案。上传一张 JPEG 或 PNG 大板扫描图开始。</div>
+            <div id="cleanupEditor" class="cleanup-editor hidden"></div>
+          </section>
+
           <section class="panel" id="slabPanel">
-            <div class="panel-head"><div><span class="step-no">02</span><h2>天然大板建档</h2></div><button class="button secondary" id="toggleSlabForm">＋ 录入大板</button></div>
+            <div class="panel-head"><div><span class="step-no">03</span><h2>天然大板建档</h2></div><button class="button secondary" id="toggleSlabForm">＋ 录入大板</button></div>
             <form id="slabForm" class="inline-form hidden">
               <label>板号<input id="slabLabel" value="A01" required maxlength="30"></label>
               <label>宽 mm<input id="slabWidth" type="number" value="1800" min="50" step="1" required></label>
@@ -66,7 +88,7 @@
           </section>
 
           <section class="panel" id="layoutPanel">
-            <div class="panel-head"><div><span class="step-no">03</span><h2>效果排板与定稿</h2></div><div class="strategy-group"><button class="chip" data-strategy="yield">出材优先</button><button class="chip active" data-strategy="balanced">均衡</button><button class="chip" data-strategy="effect">效果优先</button></div></div>
+            <div class="panel-head"><div><span class="step-no">04</span><h2>效果排板与定稿</h2></div><div class="strategy-group"><button class="chip" data-strategy="yield">出材优先</button><button class="chip active" data-strategy="balanced">均衡</button><button class="chip" data-strategy="effect">效果优先</button></div></div>
             <div id="planArea" class="empty-state">确认零件与大板后，生成一份可复核的排板方案。</div>
           </section>
         </div>
@@ -92,6 +114,7 @@
 
   <div id="toast" class="toast" role="status"></div>
   <script src="/app.js" defer></script>
+  <script src="/scan_cleanup.js" defer></script>
 </body>
 </html>
 

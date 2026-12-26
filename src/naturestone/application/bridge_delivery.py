@@ -449,16 +449,41 @@ def _write_preview(destination: Path, *, original_parts: list[Any], layout: dict
     image.save(destination, optimize=True)
 
 
-def generate_bridge_delivery(*, numbered_dxf: str | Path, measurement_json: str | Path, scan_image: str | Path, output_dir: str | Path, mode: str = "centered") -> dict[str, Any]:
+def validate_bridge_avoidance(layout: dict[str, Any], cleanup_manifest: dict[str, Any], *, clearance_mm: float = 5.0) -> dict[str, Any]:
+    """桥切前独立核对：零件及 5 mm 刀缝不得碰到已确认人工瑕疵的避让缓冲区。"""
+    zones = [Polygon(zone["outline_mm"]) for zone in cleanup_manifest.get("avoidance_zones", [])]
+    if any(not zone.is_valid or zone.is_empty for zone in zones):
+        raise ValueError("扫描清理清单包含无效的瑕疵避让多边形")
+    blocked = [zone.buffer(clearance_mm) for zone in zones]
+    kerf_mm = float(layout["kerf_mm"])
+    conflicts: list[str] = []
+    for placement in layout["placements"]:
+        x, y, width, height = (float(placement[key]) for key in ("x_mm", "y_mm", "width_mm", "height_mm"))
+        cut_halo = box(x, y, x + width, y + height).buffer(kerf_mm / 2.0)
+        for zone, area in zip(zones, blocked):
+            if cut_halo.intersects(area) and cut_halo.intersection(area).area > 1e-6:
+                conflicts.append(placement["code"])
+                break
+    if conflicts:
+        raise ValueError("排板与已确认的人工瑕疵避让区冲突：" + "、".join(conflicts) + f"；需保持 {clearance_mm:g} mm 避让间距，不放宽限制")
+    return {"passed": True, "confirmed_defect_zones": len(zones), "clearance_mm": clearance_mm, "checked_parts": len(layout["placements"])}
+
+
+def generate_bridge_delivery(*, numbered_dxf: str | Path, scan_image: str | Path, cleanup_manifest: str | Path, output_dir: str | Path, mode: str = "centered", measurement_json: str | Path | None = None) -> dict[str, Any]:
     if mode not in {"centered", "economic"}:
         raise ValueError("mode 只能是 centered 或 economic")
-    numbered_dxf, measurement_json, scan_image, output_dir = Path(numbered_dxf), Path(measurement_json), Path(scan_image), Path(output_dir)
+    numbered_dxf, scan_image, output_dir, cleanup_path = Path(numbered_dxf), Path(scan_image), Path(output_dir), Path(cleanup_manifest)
     output_dir.mkdir(parents=True, exist_ok=True)
     texture_root = output_dir / "textures"
     texture_root.mkdir(exist_ok=True)
-    measurement = json.loads(measurement_json.read_text(encoding="utf-8"))
-    calibration = measurement["calibration"]
-    board = Polygon(measurement["contour"]["vertices_mm"])
+    cleanup = json.loads(cleanup_path.read_text(encoding="utf-8"))
+    record = cleanup.get("record", {})
+    if record.get("status") != "confirmed" or record.get("lab_review", {}).get("status") != "confirmed" or record.get("lab_review", {}).get("overlay_visible") is not False:
+        raise ValueError("排板前必须完成扫描资料清理，并由人工确认 Lab 底色与整板资料")
+    if hashlib.sha256(scan_image.read_bytes()).hexdigest() != record.get("original_sha256"):
+        raise ValueError("待排板扫描图不是清理档案中经人工确认的原始扫描，拒绝排板")
+    calibration = record["calibration"]
+    board = Polygon(record["outline_mm"])
     usable = inset_usable_region(board)
     if usable.geom_type != "Polygon":
         raise ValueError("可切割区域不是单一连续多边形")
@@ -466,10 +491,11 @@ def generate_bridge_delivery(*, numbered_dxf: str | Path, measurement_json: str 
     parts, _ = extract_parts(original_doc)
     original_parts = assign_numbers(parts, "Calacatta-01")
     layout = build_economic_layout(board, original_parts, kerf_mm=5.0, cols=5, rows=3) if mode == "economic" else build_bridge_layout(board, original_parts, kerf_mm=5.0, cols=5, rows=3)
+    avoidance_result = validate_bridge_avoidance(layout, cleanup, clearance_mm=CONTOUR_INSET_MM)
     # DXF 的 IMAGE 是外部参照。CAD 会按路径缓存位图，因此不能让不同方案、
     # 不同纹理内容复用 Calacatta-01.png 这样的固定名称。方案指纹绑定本次
     # 扫描摘要、标定、模式以及每块零件的大板位置；路径变化也会迫使 CAD 重读。
-    plan_fingerprint = hashlib.sha256(json.dumps({"scan_sha256": hashlib.sha256(Path(scan_image).read_bytes()).hexdigest(), "mode": mode, "calibration": calibration, "placements": [{k: p[k] for k in ("code", "x_mm", "y_mm", "width_mm", "height_mm", "rotation_deg")} for p in layout["placements"]]}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:12]
+    plan_fingerprint = hashlib.sha256(json.dumps({"scan_sha256": hashlib.sha256(scan_image.read_bytes()).hexdigest(), "cleanup_id": record.get("id"), "avoidance_zones": cleanup.get("avoidance_zones", []), "mode": mode, "calibration": calibration, "placements": [{k: p[k] for k in ("code", "x_mm", "y_mm", "width_mm", "height_mm", "rotation_deg")} for p in layout["placements"]]}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:12]
     texture_bundle = f"textures/plan-{plan_fingerprint}"
     texture_dir = output_dir / texture_bundle
     texture_dir.mkdir(parents=True, exist_ok=True)
@@ -492,7 +518,8 @@ def generate_bridge_delivery(*, numbered_dxf: str | Path, measurement_json: str 
         texture_files[code] = f"{texture_bundle}/{code}.png"
         sample_regions[code] = region
 
-    cleaned_path = Path(measurement["outputs"]["cleaned"])
+    # 只用已确认清理档案中的无叠色 RGBA 底图；Lab 和人工色笔留在独立图层。
+    cleaned_path = cleanup_path.parent / record["layers"]["final_effect_base"]
     cleaned = Image.open(cleaned_path).convert("RGBA")
     slab_panel = Image.new("RGB", cleaned.size, DARK)
     slab_panel.paste(cleaned, mask=cleaned.getchannel("A"))
@@ -541,8 +568,9 @@ def generate_bridge_delivery(*, numbered_dxf: str | Path, measurement_json: str 
     else:
         grid_summary = {"cols": layout["grid"]["cols"], "rows": layout["grid"]["rows"], "pitch_mm": layout["grid"]["pitch_mm"], "min_clearance_to_usable_boundary_mm": layout["grid"]["min_clearance_mm"]}
     manifest = {
-        "source": {"numbered_dxf": str(numbered_dxf), "measurement": str(measurement_json), "scan": str(scan_image)},
-        "rule": {"contour_inset_mm": CONTOUR_INSET_MM, "kerf_mm": layout["kerf_mm"], "allowed_rotations_deg": [0, 90, 180, 270], "machine": "bridge saw", "straight_through_cuts_only": True, "layout_mode": mode},
+        "source": {"numbered_dxf": str(numbered_dxf), "scan": str(scan_image), "scan_cleanup_manifest": str(cleanup_path), "scan_cleanup_id": record.get("id"), **(({"measurement": str(measurement_json)}) if measurement_json is not None else {})},
+        "rule": {"contour_inset_mm": CONTOUR_INSET_MM, "kerf_mm": layout["kerf_mm"], "allowed_rotations_deg": [0, 90, 180, 270], "machine": "bridge saw", "straight_through_cuts_only": True, "layout_mode": mode, "scan_cleanup_required": True, "lab_overlay_baked": False, "confirmed_defects_must_be_avoided": True},
+        "scan_cleanup": {"id": record.get("id"), "confirmed_by": record.get("confirmed_by"), "confirmed_at": record.get("confirmed_at"), "lab_reviewed_by": record.get("lab_review", {}).get("reviewed_by"), "lab_reviewed_at": record.get("lab_review", {}).get("reviewed_at"), "original_resolution_px": [record.get("width_px"), record.get("height_px")], "final_display_layer": record["layers"]["final_effect_base"], "avoidance": avoidance_result},
         "layout": {"slab": "189 · 鱼肚白", "grid": grid_summary, "placements": [{k: v for k, v in p.items() if k != "polygon"} for p in layout["placements"]], "vertical_paths": layout["vertical_paths"], "horizontal_paths": layout["horizontal_paths"], "metrics": layout["metrics"], "validation": layout["validation"]},
         "dxf": {"path": str(dxf_path), "sha256": hashlib.sha256(dxf_path.read_bytes()).hexdigest(), "entity_counts": counts, "panels": {"A_original": offsets["offset_original"], "B_textured_original": offsets["offset_textured_original"], "C_slab_layout": offsets["offset_slab_layout"]}, "plan_fingerprint": plan_fingerprint, "texture_bundle": texture_bundle, "image_paths_mode": "absolute_workspace_paths", "absolute_images": [str((output_dir / path).resolve()) for path in [slab_panel_file, *texture_files.values()]], "texture_sha256": {code: hashlib.sha256((output_dir / relative).read_bytes()).hexdigest() for code, relative in texture_files.items()}, "note": "DXF 的 IMAGE 使用方案哈希目录内 PNG 的绝对路径，确保当前工作区直接打开即可显示照片；请保留成果目录。ZIP 同时保存这些图片。"},
         "outputs": {"dxf": str(dxf_path), "preview": str(preview_path), "mapping_csv": str(mapping_path), "cutting_csv": str(cuts_path), "manifest": str(output_dir / f"{stem}_成果说明.json")},

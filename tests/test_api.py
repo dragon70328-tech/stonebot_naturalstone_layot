@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from conftest import dxf_bytes
 from naturestone.api import create_app
 from naturestone.config import Settings
+from naturestone.domain.scan_cleanup import ScanCleanupRecord
 
 
 def test_api_full_workflow(tmp_path):
@@ -21,6 +22,13 @@ def test_api_full_workflow(tmp_path):
             assert client.post(f"/api/parts/{part['id']}/confirm").status_code == 200
         slab = client.post(f"/api/projects/{project['id']}/slabs", json={"label": "A01", "width_mm": 1800, "height_mm": 900, "calibration": {"method": "fiducial", "pixels_per_mm_x": 2, "pixels_per_mm_y": 2}, "surface": {"mean_lab": [62, 3, 5], "vein_angle_deg": 20, "vein_strength": 0.8, "source": "manual"}}).json()
         assert client.post(f"/api/slabs/{slab['id']}/confirm").status_code == 200
+        # 本测试聚焦 API 纵向流程；确认清理档案的完整图像流程由 test_scan_cleanup 验证。
+        runtime = app.state.runtime
+        slab_record = runtime.slabs.get(slab["id"])
+        cleanup = ScanCleanupRecord(project_id=project["id"], label="A01", original_filename="fixture.png", original_sha256="fixture", original_media_type="image/png", width_px=64, height_px=64, status="confirmed", slab_revision_id=slab_record.id)
+        runtime.repo.put("scan_cleanup", cleanup, project_id=project["id"])
+        slab_record.scan_cleanup_id = cleanup.id
+        runtime.repo.put("slab", slab_record, project_id=project["id"])
         plan = client.post(f"/api/projects/{project['id']}/plans", json={"strategy": "balanced"}).json()
         assert plan["metrics"]["used_slabs"] == 1
         result = client.post(f"/api/plans/{plan['id']}/finalize").json()

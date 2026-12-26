@@ -109,6 +109,8 @@ def calibrate_rulers(gray: np.ndarray) -> ScanCalibration:
         coef = np.linalg.lstsq(design[keep], y[keep], rcond=None)[0]
         return coef, y[keep] - design[keep] @ coef
 
+    if len(horizontal) < 3:
+        raise ValueError("图中没有检测到足够的底部实物刻度，不能自动拟合标尺")
     hcoef, hres = fit(horizontal, 0.75)
 
     # 左侧 CM 刻度位于纵向主脊右侧。中位数可抑制纸张污渍；数字覆盖形成的
@@ -136,6 +138,8 @@ def calibrate_rulers(gray: np.ndarray) -> ScanCalibration:
         if weights.sum() > 0:
             vertical.append((k, float((rows * weights).sum() / weights.sum())))
 
+    if len(vertical) < 3:
+        raise ValueError("图中没有检测到足够的左侧实物刻度，不能自动拟合标尺")
     vcoef, vres = fit(vertical, 0.65)
     horizontal_axis = _axis(hcoef[0], hcoef[1], hres, count=len(hres))
     # 拟合索引 k 自上而下递增；k=117 是 y 轴 0 mm。
@@ -189,13 +193,30 @@ def _flood_scanline(mask: np.ndarray, seeds: list[tuple[int, int]]) -> np.ndarra
     return seen.astype(bool)
 
 
-def _board_mask(gray: np.ndarray, threshold: float, roi: tuple[int, int, int, int]) -> np.ndarray:
+def _board_mask(gray: np.ndarray, threshold: float, roi: tuple[int, int, int, int], seed: tuple[int, int] | None = None) -> np.ndarray:
     x0, y0, x1, y1 = roi
     bright = gray[y0:y1, x0:x1] > threshold
     h, w = bright.shape
     # 只保留与石材内部种子连通的亮区，排除 JPEG 杂点；随后填平板内纹线
     # 形成的暗孔，但保留与外部黑背景连通的真实凹边。
-    component = _flood_scanline(bright, [(700 - y0, 950 - x0)])
+    if seed is None:
+        # 通用俯视扫描：在黑底中寻找板面内部的亮点。默认取靠近画面中心、
+        # 灰度较高的采样点，适用于大板居中、四周为黑色背景的输入。
+        candidates: list[tuple[float, int, int]] = []
+        for fy in (0.35, 0.5, 0.65):
+            for fx in (0.35, 0.5, 0.65):
+                sx, sy = int(w * fx), int(h * fy)
+                if bright[sy, sx]:
+                    candidates.append((float(bright[max(0, sy - 2):sy + 3, max(0, sx - 2):sx + 3].mean()), sx, sy))
+        if not candidates:
+            raise ValueError("灰度阈值过高或大板不在画面中部，未找到可用的板面种子点")
+        _, sx, sy = max(candidates)
+        seed_xy = (sy, sx)
+    else:
+        seed_xy = (int(seed[1]) - y0, int(seed[0]) - x0)
+    if not (0 <= seed_xy[0] < h and 0 <= seed_xy[1] < w):
+        raise ValueError("板面种子点超出扫描图范围")
+    component = _flood_scanline(bright, [seed_xy])
     inverse = ~component
     seeds = [(0, x) for x in range(w)] + [(h - 1, x) for x in range(w)] + [(y, 0) for y in range(h)] + [(y, w - 1) for y in range(h)]
     exterior = _flood_scanline(inverse, seeds)
@@ -288,9 +309,18 @@ def _pixel_vertices_to_mm(points: np.ndarray, calibration: ScanCalibration) -> n
     return np.column_stack([x, y])
 
 
-def _measure_variant(gray: np.ndarray, calibration: ScanCalibration, threshold: float, epsilon: float) -> dict[str, Any]:
-    px0, py0, px1, py1 = 37, 0, 1919, 1242
-    filled = _board_mask(gray, threshold, (px0, py0, px1, py1))
+def _measure_variant(gray: np.ndarray, calibration: ScanCalibration, threshold: float, epsilon: float, *, roi: tuple[int, int, int, int] | None = None, seed: tuple[int, int] | None = None) -> dict[str, Any]:
+    image_h, image_w = gray.shape
+    if roi is None:
+        if (image_w, image_h) == (1919, 1280):
+            # 189 号实物扫描的 L 形标尺占底边和左边，保持已验证的排除范围。
+            roi, seed = (37, 0, 1919, 1242), (950, 700)
+        else:
+            roi = (1, 1, image_w - 1, image_h - 1)
+    px0, py0, px1, py1 = roi
+    if not (0 <= px0 < px1 <= image_w and 0 <= py0 < py1 <= image_h):
+        raise ValueError("扫描轮廓识别 ROI 超出图片范围")
+    filled = _board_mask(gray, threshold, roi, seed)
     raw_pixels = _boundary_ring(filled)
     raw_pixels[:, 0] += px0
     raw_pixels[:, 1] += py0
@@ -333,17 +363,44 @@ def _measure_variant(gray: np.ndarray, calibration: ScanCalibration, threshold: 
     }
 
 
-def measure_scan(source: str | Path, output_dir: str | Path, *, threshold: int = 128, simplify_px: float = 0.25, pixels_per_tick: float | None = 10.5144, origin_x_px: float = 36.69881994, origin_y_px: float = 1241.6519432) -> dict[str, Any]:
-    """执行完整测量并写出绿线图、透明清洗图、掩膜、顶点 CSV 与 JSON。"""
+def manual_scale_calibration(*, mm_per_px_x: float, mm_per_px_y: float, origin_x_px: float, origin_y_px: float) -> ScanCalibration:
+    """采用用户提供的像素当量，适合没有随图实物标尺的已知尺寸扫描。"""
+    if mm_per_px_x <= 0 or mm_per_px_y <= 0:
+        raise ValueError("每像素毫米数必须大于零")
+    axis = lambda origin, mm_per_px: RulerAxis(origin_px=float(origin), tick_period_px=1.0 / float(mm_per_px), tick_interval_mm=1.0, ticks_used=0, rms_px=0.0, max_residual_px=0.0)
+    return ScanCalibration(axis(origin_x_px, mm_per_px_x), axis(origin_y_px, mm_per_px_y), mode="manual_pixel_scale")
+
+
+def measure_scan(source: str | Path, output_dir: str | Path, *, threshold: int = 128, simplify_px: float = 0.25, pixels_per_tick: float | None = 10.5144, origin_x_px: float = 36.69881994, origin_y_px: float = 1241.6519432, mm_per_px_x: float | None = None, mm_per_px_y: float | None = None, roi: tuple[int, int, int, int] | None = None, seed: tuple[int, int] | None = None) -> dict[str, Any]:
+    """执行完整测量并写出绿线图、透明清洗图、掩膜、顶点 CSV 与 JSON。
+
+    所有图片产物保持输入扫描的原始像素尺寸。默认标定与 ROI 继续适配 189 号
+    实物扫描；其他图可用 `mm_per_px_x/y` 和可选 `roi` 提供人工标定。
+    """
     source, output_dir = Path(source), Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     rgb_image = Image.open(source).convert("RGB")
     rgb = np.asarray(rgb_image)
     gray = rgb.mean(axis=2)
-    fitted_calibration = calibrate_rulers(gray)
-    calibration = fitted_calibration if pixels_per_tick is None else manual_calibration(pixels_per_tick=pixels_per_tick, origin_x_px=origin_x_px, origin_y_px=origin_y_px)
-    result = _measure_variant(gray, calibration, threshold, simplify_px)
-    variants = [_measure_variant(gray, calibration, t, simplify_px) for t in (96, 112, 128, 144)]
+    if (mm_per_px_x is None) != (mm_per_px_y is None):
+        raise ValueError("mm_per_px_x 与 mm_per_px_y 必须同时提供")
+    if mm_per_px_x is not None and mm_per_px_y is not None:
+        calibration = manual_scale_calibration(mm_per_px_x=mm_per_px_x, mm_per_px_y=mm_per_px_y, origin_x_px=origin_x_px, origin_y_px=origin_y_px)
+        fitted_calibration = None
+    elif pixels_per_tick is None:
+        fitted_calibration = calibrate_rulers(gray)
+        calibration = fitted_calibration
+    else:
+        calibration = manual_calibration(pixels_per_tick=pixels_per_tick, origin_x_px=origin_x_px, origin_y_px=origin_y_px)
+        fitted_calibration = None
+        if rgb_image.size == (1919, 1280):
+            try:
+                fitted_calibration = calibrate_rulers(gray)
+            except (ValueError, IndexError, np.linalg.LinAlgError):
+                # 自动拟合只用于对照；人工固定标定不因图片没有实物刻度而失效。
+                fitted_calibration = None
+    result = _measure_variant(gray, calibration, threshold, simplify_px, roi=roi, seed=seed)
+    variants = [_measure_variant(gray, calibration, t, simplify_px, roi=roi, seed=seed) for t in (96, 112, 128, 144)]
     width = float(result["width_mm"])
     height = float(result["height_mm"])
     area_mm2 = float(result["area_mm2"])
@@ -426,7 +483,7 @@ def measure_scan(source: str | Path, output_dir: str | Path, *, threshold: int =
         "source": str(source),
         "image_size_px": [rgb_image.width, rgb_image.height],
         "calibration": asdict(calibration),
-        "fitted_ruler_calibration_for_comparison": asdict(fitted_calibration),
+        "fitted_ruler_calibration_for_comparison": asdict(fitted_calibration) if fitted_calibration is not None else None,
         "contour": {
             "method": "largest bright component on black background, holes filled, boundary traced and RDP simplified",
             "gray_threshold": threshold,

@@ -63,9 +63,10 @@ async function loadWorkspace() {
 
 function renderWorkspace() {
   const w = state.workspace; $('#welcome').classList.add('hidden'); $('#projectView').classList.remove('hidden'); $('#projectName').textContent = w.project.name; $('#projectDescription').textContent = w.project.description || `创建于 ${timeLabel(w.project.created_at)} · 项目 ${w.project.id}`;
-  const confirmedParts = w.parts.filter(p => p.status === 'confirmed').length, confirmedSlabs = w.slabs.filter(s => s.status === 'confirmed').length;
-  const steps = [[confirmedParts > 0, `图纸 ${confirmedParts}/${w.parts.length}`], [confirmedSlabs > 0, `大板 ${confirmedSlabs}/${w.slabs.length}`], [w.plans.length > 0, `方案 ${w.plans.length}`], [w.plans.some(p => p.status === 'final'), '已定稿']];
-  $('#flowSteps').innerHTML = steps.map(([done, text]) => `<span class="flow-step ${done ? 'done' : ''}">${text}</span>`).join(''); renderParts(); renderSlabs(); renderPlans();
+  const confirmedParts = w.parts.filter(p => p.status === 'confirmed').length, confirmedSlabs = w.slabs.filter(s => s.status === 'confirmed' && s.scan_cleanup_id).length;
+  const cleanups = w.scan_cleanups || [], confirmedCleanups = cleanups.filter(s => s.status === 'confirmed').length;
+  const steps = [[confirmedParts > 0, `图纸 ${confirmedParts}/${w.parts.length}`], [confirmedCleanups > 0, `扫描清理 ${confirmedCleanups}/${cleanups.length}`], [confirmedSlabs > 0, `大板 ${confirmedSlabs}/${w.slabs.length}`], [w.plans.length > 0, `方案 ${w.plans.length}`], [w.plans.some(p => p.status === 'final'), '已定稿']];
+  $('#flowSteps').innerHTML = steps.map(([done, text]) => `<span class="flow-step ${done ? 'done' : ''}">${text}</span>`).join(''); renderParts(); renderSlabs(); renderPlans(); window.ScanCleanupUI?.setProject(state.projectId);
 }
 
 function renderParts() {
@@ -88,7 +89,7 @@ async function uploadDrawing(e) {
 function renderSlabs() {
   const slabs = state.workspace.slabs, box = $('#slabsList');
   if (!slabs.length) { box.innerHTML = '<div class="empty-state" style="grid-column:1/-1">录入第一张待加工大板。系统只把已标定、已确认的轮廓和瑕疵用于排板。</div>'; return; }
-  box.innerHTML = slabs.map(s => `<article class="slab-card-ui"><header><b>${esc(s.label)}</b><span class="tag ${s.status === 'confirmed' ? 'ok' : ''}">${s.status === 'confirmed' ? '已确认' : s.status === 'draft' ? '待确认' : esc(s.status)}</span></header><div class="slab-preview"></div><div class="slab-meta"><span>${fmtNumber(Math.max(...s.outline.map(p => p.x)) / 1000)} × ${fmtNumber(Math.max(...s.outline.map(p => p.y)) / 1000)} mm</span><span>L* ${s.surface.mean_lab[0]} · 纹理 ${s.surface.vein_angle_deg}°</span></div><div class="slab-meta"><span>标定：${s.calibration.method === 'uncalibrated' ? '未标定' : '已标定'} · 限制区 ${s.restrictions.filter(r => r.status === 'confirmed').length}</span>${s.status === 'confirmed' ? '' : `<button class="small-btn good" onclick="confirmSlab('${s.id}')">人工确认</button>`}</div></article>`).join('');
+  box.innerHTML = slabs.map(s => `<article class="slab-card-ui"><header><b>${esc(s.label)}</b><span class="tag ${s.status === 'confirmed' && s.scan_cleanup_id ? 'ok' : ''}">${s.status === 'confirmed' ? (s.scan_cleanup_id ? '扫描清理已确认 · 可排板' : '旧版手工录入 · 仅存档') : s.status === 'draft' ? '待确认' : esc(s.status)}</span></header><div class="slab-preview"></div><div class="slab-meta"><span>${fmtNumber(Math.max(...s.outline.map(p => p.x)) / 1000)} × ${fmtNumber(Math.max(...s.outline.map(p => p.y)) / 1000)} mm</span><span>L* ${s.surface.mean_lab[0]} · 纹理 ${s.surface.vein_angle_deg}°</span></div><div class="slab-meta"><span>标定：${s.calibration.method === 'uncalibrated' ? '未标定' : '已标定'} · 人工瑕疵避让区 ${s.restrictions.filter(r => r.status === 'confirmed').length}</span>${s.status === 'confirmed' ? '' : `<button class="small-btn good" onclick="confirmSlab('${s.id}')">人工确认</button>`}</div></article>`).join('');
 }
 window.confirmSlab = async id => { try { await api(`/api/slabs/${id}/confirm`, { method: 'POST' }); await loadWorkspace(); toast('大板已确认并锁定为排板依据'); } catch (e) { toast(e.message); } };
 async function createSlab(e) {
@@ -98,7 +99,7 @@ async function createSlab(e) {
 }
 
 async function generatePlan() {
-  if (state.busy) return; if (!state.workspace.parts.some(p => p.status === 'confirmed') || !state.workspace.slabs.some(s => s.status === 'confirmed')) { toast('请先人工确认至少一个零件和一张已标定大板'); return; }
+  if (state.busy) return; if (!state.workspace.parts.some(p => p.status === 'confirmed') || !state.workspace.slabs.some(s => s.status === 'confirmed' && s.scan_cleanup_id)) { toast('请先人工确认至少一个零件，并在“大板扫描资料清理”中确认一张大板；旧版手工录入大板不能直接排板'); return; }
   state.busy = true; renderPlansLoading();
   try { const plan = await api(`/api/projects/${state.projectId}/plans`, { method: 'POST', body: JSON.stringify({ strategy: state.strategy }) }); state.activePlanId = plan.id; state.workspace = await api(`/api/projects/${state.projectId}`); renderWorkspace(); toast('方案已生成并通过独立校验'); } catch (e) { state.workspace = await api(`/api/projects/${state.projectId}`); renderWorkspace(); toast(e.message); } finally { state.busy = false; }
 }

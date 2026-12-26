@@ -54,6 +54,42 @@ $env:NATURESTONE_AI_MODEL = "your-multimodal-model"
 - 移动已锁定零件前必须先解除锁定。定稿方案不接受位置修改；新定稿会将旧定稿标为被替代。
 - PDF、DXF 与清单引用同一方案版本。DXF 按毫米写出，交付前重新解析并核对零件数和面积。
 
+## 排板前的扫描资料清理分项
+
+工作台把「大板扫描资料清理」作为独立分项（步骤 02），排在效果排板之前。清理档案保存在 `data/scan_cleanups/<清理编号>/`，同时由 SQLite 保存可查询状态；每张扫描一个独立目录，不覆盖原始文件。`PlanningService` 只接受由已确认清理档案生成的大板，旧版手工录入大板仅保留作历史演示。
+
+清理顺序和留档内容：
+
+1. **保留原图**：原 JPEG/PNG 按上传字节写入 `original/`，校验 SHA-256，不重编码、不更改宽高。原始扫描、轮廓线图、掩膜和清洗底图都保持原始像素尺寸。
+2. **尺寸与真实轮廓**：复用 189 号扫描标定与轮廓提取，记录实际外接尺寸、净面积、真实轮廓顶点（原始像素及毫米）和内退 5 mm 可用区。189 号实物标尺参数已经预填；其他扫描须提供自己的标尺每格像素与零点，或通过识别接口的 `mm_per_px_x/y` 提供每像素毫米数。
+3. **人工彩色瑕疵标记笔**：裂纹红色、孔洞黄绿色、色斑/污染橙色、崩边/边损紫色。笔画保存为原始像素坐标和笔宽，生成独立透明复核层、并集掩膜和按类型掩膜；不写入原图或取纹底图。确认整板后，笔画缓冲区换算为毫米多边形，写入 `avoidance_mm.json` 并成为排板大板的已确认限制区，后续排板必须避让。
+4. **Lab 底色候选**：把原始 RGB 转为 CIE L*a*b*（D65），平滑后对 L*、a*、b* 分别计算稳健中位数和 MAD，识别底色偏亮、偏暗、偏暖、偏冷区域，在独立的 RGBA 图层用半透明颜色显示。算法版本、灵敏度、阈值、像素数和面积写入 `lab/lab_analysis.json`；结果只是候选，仍需人工判断。
+5. **人工确认并隐藏**：人确认底色判断正确后，清理记录保存确认人与时间，`overlay_visible=false`，最终显示切到 `final_effect_base.png`，只显示原始扫描像素与透明轮廓，无 Lab 或瑕疵叠色。半透明图层和复核快照仍保存在 `lab/` 供追溯，但默认不显示；调整灵敏度重新分析会重新进入待确认状态。
+
+主要接口（`/docs` 可查看完整契约）：
+
+- `POST /api/projects/{project_id}/scan-cleanups?filename=...&label=...`：上传扫描原件并生成轮廓、尺寸和 Lab 候选。
+- `POST /api/scan-cleanups/{id}/recognize`：用另一组标定/阈值重新识别，不改变原始图。
+- `POST /api/scan-cleanups/{id}/lab/analyze`、`POST .../lab/confirm`：按灵敏度生成候选，或记录人工判断并隐藏半透明层。
+- `PUT /api/scan-cleanups/{id}/defects`：整体保存当前人工笔画；传空列表表示人工确认没有瑕疵。
+- `POST /api/scan-cleanups/{id}/confirm`：在 Lab 经人工确认后锁定整板清理资料，生成排板大板、已确认避让区和 `cleanup_manifest.json`。
+- `GET /api/scan-cleanups/{id}/layers/{layer}`：读取原图、无叠色底图、轮廓、Lab 或瑕疵复核图层；工作台画布在浏览器内只为显示而适配宽度，图层文件本身保持原生像素。
+
+通用 `PlanningService` 只把清理状态为 `confirmed`、且 `slab_revision_id` 指向本档案生成的已确认大板作为排板输入。桥切交付脚本同样改为强制传入 `--cleanup-manifest data/scan_cleanups/<编号>/cleanup_manifest.json`：校验原件 SHA-256、整板与 Lab 的人工确认状态，只从 `final_effect_base.png` 取最终底图，并逐件检查成品与 5 mm 刀缝是否碰到已确认人工瑕疵的避让缓冲区（保持 5 mm 间距）。未确认、Lab 仍可见、原图不匹配或碰到瑕疵时，排板在写出取纹和交付前终止。工作日志中 12 月 25 日的旧桥切命令是制度变更前的历史记录；新执行需要先由人在工作台确认清洁档案，再传 `--cleanup-manifest`。
+
+每个档案的典型持久化布局：
+
+```text
+data/scan_cleanups/<清理编号>/
+  original/                  与上传完全相同的原件字节
+  layers/                    轮廓线图、掩膜、RGBA 最终底图（原始宽高）
+  lab/                       Lab 半透明层、标签掩膜、统计 JSON、复核快照
+  annotations/               人工色笔透明层、总掩膜、分色掩膜、笔画 JSON
+  measurement/               标尺标定、顶点 CSV、测量 JSON 与中间产物
+  avoidance_mm.json          已确认瑕疵换算后的毫米避让多边形
+  cleanup_manifest.json      确认后的完整清单与文件记录
+```
+
 ## 大板扫描测量
 
 `scan_measure` 根据扫描图底部水平厘米标尺与左侧竖向厘米标尺拟合像素—毫米映射，不读取刻度数字猜测长度。它从黑色背景中分离最大连通板面、填平内部纹理暗孔、保留真实凹边，再将边界简化为可回读的毫米多边形。

@@ -9,6 +9,7 @@ from .assistant import AssistantService
 from .delivery import DeliveryService
 from .planner import PlanningService
 from .review import ReviewService
+from .scan_cleanup import ScanCleanupService
 from .slabs import SlabService
 
 
@@ -22,6 +23,7 @@ class Runtime:
     planner: PlanningService
     delivery: DeliveryService
     assistant: AssistantService
+    scan_cleanups: ScanCleanupService
 
     @classmethod
     def create(cls, settings: Settings, gateway: MultimodalGateway | None = None) -> "Runtime":
@@ -33,7 +35,8 @@ class Runtime:
         planner = PlanningService(repo)
         delivery = DeliveryService(repo, artifacts, planner)
         assistant = AssistantService(repo, artifacts, gateway or MultimodalGateway(settings), planner)
-        return cls(settings, repo, artifacts, review, slabs, planner, delivery, assistant)
+        scan_cleanups = ScanCleanupService(repo, artifacts, settings.data_dir / "scan_cleanups")
+        return cls(settings, repo, artifacts, review, slabs, planner, delivery, assistant, scan_cleanups)
 
     def close(self) -> None:
         self.repo.close()

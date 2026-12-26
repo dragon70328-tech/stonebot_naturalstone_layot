@@ -29,6 +29,7 @@ from ..domain.models import (
     ScoreBreakdown,
     SlabRevision,
 )
+from ..domain.scan_cleanup import ScanCleanupRecord
 from ..infrastructure.repository import Repository
 
 CONTOUR_INSET_MM = 5.0
@@ -88,11 +89,20 @@ class PlanningService:
         if strategy not in {"yield", "balanced", "effect"}:
             raise InvalidGeometry("未知排板策略")
         parts = [p for p in self.repo.list("part", PartRevision, project_id=project_id) if p.status == ApprovalStatus.CONFIRMED and p.outline]
-        slabs = [s for s in self.repo.list("slab", SlabRevision, project_id=project_id) if s.status == ApprovalStatus.CONFIRMED]
+        # 排板硬门：只接受由已确认扫描清理资料生成的大板版本。手工演示大板
+        # 仍可存档和查看，但不能成为新排板输入，也不能绕过瑕疵避让。
+        confirmed_slabs = [s for s in self.repo.list("slab", SlabRevision, project_id=project_id) if s.status == ApprovalStatus.CONFIRMED]
+        slabs: list[SlabRevision] = []
+        for slab in confirmed_slabs:
+            if not slab.scan_cleanup_id:
+                continue
+            cleanup = self.repo.get("scan_cleanup", ScanCleanupRecord, slab.scan_cleanup_id)
+            if cleanup and cleanup.project_id == project_id and cleanup.status == "confirmed" and cleanup.slab_revision_id == slab.id:
+                slabs.append(slab)
         if not parts:
             raise Conflict("没有已确认的可排零件")
         if not slabs:
-            raise Conflict("没有已确认且完成标定的大板")
+            raise Conflict("没有完成扫描资料清理并人工确认的大板；排板前必须先在“大板扫描资料清理”中确认原图、真实轮廓、Lab 底色和人工瑕疵")
         effect = self.get_effect(effect_id) if effect_id else self.create_default_effect(project_id, actor)
         if effect.project_id != project_id or effect.status != ApprovalStatus.CONFIRMED:
             raise Conflict("排板只能使用本项目已确认的效果要求")

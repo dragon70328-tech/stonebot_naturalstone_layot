@@ -124,6 +124,8 @@ class SlabRevision(Record):
     restrictions: list[Restriction] = Field(default_factory=list)
     calibration: Calibration = Field(default_factory=Calibration)
     scan_artifact_id: str | None = None
+    # 新排板流程只接受由已确认扫描清理资料生成的版本；历史手工演示数据此字段为空。
+    scan_cleanup_id: str | None = None
     surface: SurfaceFeatures = Field(default_factory=SurfaceFeatures)
     status: ApprovalStatus = ApprovalStatus.DRAFT
     confirmed_by: str | None = None

@@ -7,7 +7,17 @@ import pytest
 
 from naturestone.domain.errors import Conflict
 from naturestone.domain.models import Artifact, Calibration, EdgeRef, EffectRequirement, EffectWeights, PairingConstraint, SurfaceFeatures
+from naturestone.domain.scan_cleanup import ScanCleanupRecord
 from conftest import dxf_bytes
+
+
+def mark_cleanup_confirmed(runtime, project, slab):
+    """排板测试使用已确认清理档案的契约；扫描图像本身由 test_scan_cleanup 覆盖。"""
+    current = runtime.slabs.get(slab.id)
+    cleanup = ScanCleanupRecord(project_id=project.id, label=current.label, original_filename="fixture.png", original_sha256="fixture", original_media_type="image/png", width_px=64, height_px=64, status="confirmed", slab_revision_id=current.id)
+    runtime.repo.put("scan_cleanup", cleanup, project_id=project.id)
+    current.scan_cleanup_id = cleanup.id
+    runtime.repo.put("slab", current, project_id=project.id)
 
 
 def prepare(runtime, project):
@@ -17,6 +27,7 @@ def prepare(runtime, project):
         runtime.review.confirm_part(part.id, "reviewer")
     slab = runtime.slabs.create_draft(project.id, "A01", 1800, 900, calibration=Calibration(method="fiducial", pixels_per_mm_x=2, pixels_per_mm_y=2), surface=SurfaceFeatures(mean_lab=[62, 3, 5], vein_angle_deg=20, vein_strength=0.8, color_variation=0.1, source="measured"))
     runtime.slabs.confirm(slab.id, "engineer")
+    mark_cleanup_confirmed(runtime, project, slab)
     return parts, slab
 
 
@@ -50,6 +61,7 @@ def test_moving_into_defect_is_rejected_and_plan_becomes_invalid(runtime, projec
     region = runtime.slabs.add_restriction(slab.id, "crack", [(0, 0), (200, 0), (200, 200), (0, 200)], "贯穿裂")
     runtime.slabs.confirm_restriction(slab.id, region.id, "reviewer")
     runtime.slabs.confirm(slab.id, "engineer")
+    mark_cleanup_confirmed(runtime, project, slab)
     plan = runtime.planner.generate(project.id, "yield")
     slab_id = plan.placements[0].slab_id
     with pytest.raises(Conflict):
@@ -62,6 +74,16 @@ def test_uncalibrated_slab_cannot_be_confirmed(runtime, project):
     slab = runtime.slabs.create_draft(project.id, "B02", 1500, 800)
     with pytest.raises(Conflict):
         runtime.slabs.confirm(slab.id, "engineer")
+
+
+def test_new_plan_requires_confirmed_scan_cleanup(runtime, project):
+    art = runtime.review.save_original(project.id, "ok.dxf", dxf_bytes(), "drawing")
+    for part in runtime.review.intake_dxf(project.id, art):
+        runtime.review.confirm_part(part.id, "reviewer")
+    slab = runtime.slabs.create_draft(project.id, "手工旧版", 1800, 900, calibration=Calibration(method="fiducial", pixels_per_mm_x=2, pixels_per_mm_y=2))
+    runtime.slabs.confirm(slab.id, "engineer")
+    with pytest.raises(Conflict, match="扫描资料清理"):
+        runtime.planner.generate(project.id, "balanced")
 
 
 def test_hard_bookmatch_and_explicit_lock(runtime, project):

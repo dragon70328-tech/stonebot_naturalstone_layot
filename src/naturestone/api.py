@@ -86,6 +86,34 @@ class VisionInput(BaseModel):
     page: int = Field(default=1, ge=1)
 
 
+class CleanupRecognizeInput(BaseModel):
+    threshold: int = Field(default=128, ge=1, le=254)
+    simplify_px: float = Field(default=0.25, ge=0, le=10)
+    pixels_per_tick: float = Field(default=10.5144, gt=0)
+    origin_x_px: float = 36.69881994
+    origin_y_px: float = 1241.6519432
+    mm_per_px_x: float | None = Field(default=None, gt=0)
+    mm_per_px_y: float | None = Field(default=None, gt=0)
+    roi: tuple[int, int, int, int] | None = None
+    seed: tuple[int, int] | None = None
+    sensitivity: float = Field(default=1.0, ge=0.2, le=3.0)
+
+
+class CleanupStrokeInput(BaseModel):
+    kind: Literal["crack", "hole", "discoloration", "edge_damage"]
+    width_px: int = Field(default=12, ge=2, le=200)
+    points: list[tuple[float, float]] = Field(min_length=1, max_length=20_000)
+    note: str = Field(default="", max_length=200)
+
+
+class CleanupDefectsInput(BaseModel):
+    strokes: list[CleanupStrokeInput] = Field(default_factory=list, max_length=500)
+
+
+class CleanupLabInput(BaseModel):
+    sensitivity: float = Field(default=1.0, ge=0.2, le=3.0)
+
+
 def actor(x_user_id: str = Header(default="local"), x_user_role: str = Header(default="admin")) -> tuple[str, str]:
     if x_user_role not in {"admin", "editor", "reviewer", "viewer"}:
         raise Forbidden("未知角色")
@@ -147,7 +175,49 @@ def create_app(settings: Settings | None = None, gateway: MultimodalGateway | No
         plans = runtime.repo.list("plan", LayoutPlan, project_id=project_id)
         observations = runtime.repo.list("observation", VisualObservation, project_id=project_id)
         exports = runtime.repo.list("export", ExportBundle, project_id=project_id)
-        return {"project": project, "parts": parts, "slabs": slabs, "effects": effects, "plans": plans, "observations": observations, "exports": exports}
+        scan_cleanups = runtime.scan_cleanups.list(project_id)
+        return {"project": project, "parts": parts, "slabs": slabs, "effects": effects, "plans": plans, "observations": observations, "exports": exports, "scan_cleanups": scan_cleanups}
+
+    @app.get("/api/projects/{project_id}/scan-cleanups")
+    def list_scan_cleanups(project_id: str) -> list:
+        _project(runtime, project_id)
+        return runtime.scan_cleanups.list(project_id)
+
+    @app.post("/api/projects/{project_id}/scan-cleanups")
+    async def create_scan_cleanup(project_id: str, request: Request, filename: str = Query(..., max_length=200), label: str = Query(default="", max_length=80), who: tuple[str, str] = Depends(require_editor)) -> dict:
+        _project(runtime, project_id)
+        data = await request.body()
+        record = runtime.scan_cleanups.create(project_id, filename, data, label=label, actor=who[0])
+        return {"cleanup": record}
+
+    @app.get("/api/scan-cleanups/{cleanup_id}")
+    def get_scan_cleanup(cleanup_id: str) -> dict:
+        return runtime.scan_cleanups.get(cleanup_id).model_dump(mode="json")
+
+    @app.post("/api/scan-cleanups/{cleanup_id}/recognize")
+    def recognize_scan_cleanup(cleanup_id: str, body: CleanupRecognizeInput, who: tuple[str, str] = Depends(require_editor)) -> dict:
+        return runtime.scan_cleanups.recognize(cleanup_id, actor=who[0], **body.model_dump()).model_dump(mode="json")
+
+    @app.post("/api/scan-cleanups/{cleanup_id}/lab/analyze")
+    def analyze_scan_lab(cleanup_id: str, body: CleanupLabInput, who: tuple[str, str] = Depends(require_editor)) -> dict:
+        return runtime.scan_cleanups.analyze_lab(cleanup_id, sensitivity=body.sensitivity, actor=who[0]).model_dump(mode="json")
+
+    @app.post("/api/scan-cleanups/{cleanup_id}/lab/confirm")
+    def confirm_scan_lab(cleanup_id: str, who: tuple[str, str] = Depends(require_editor)) -> dict:
+        return runtime.scan_cleanups.confirm_lab(cleanup_id, actor=who[0]).model_dump(mode="json")
+
+    @app.put("/api/scan-cleanups/{cleanup_id}/defects")
+    def save_scan_defects(cleanup_id: str, body: CleanupDefectsInput, who: tuple[str, str] = Depends(require_editor)) -> dict:
+        return runtime.scan_cleanups.save_defects(cleanup_id, [item.model_dump() for item in body.strokes], actor=who[0]).model_dump(mode="json")
+
+    @app.post("/api/scan-cleanups/{cleanup_id}/confirm")
+    def confirm_scan_cleanup(cleanup_id: str, who: tuple[str, str] = Depends(require_editor)) -> dict:
+        return runtime.scan_cleanups.confirm(cleanup_id, actor=who[0]).model_dump(mode="json")
+
+    @app.get("/api/scan-cleanups/{cleanup_id}/layers/{layer}")
+    def download_scan_layer(cleanup_id: str, layer: str) -> FileResponse:
+        path, media = runtime.scan_cleanups.layer_path(cleanup_id, layer)
+        return FileResponse(path, media_type=media, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/projects/{project_id}/artifacts")
     async def upload_artifact(project_id: str, request: Request, kind: Literal["drawing", "scan", "reference"] = Query(...), filename: str = Query(..., max_length=200), who: tuple[str, str] = Depends(require_editor)) -> dict:
