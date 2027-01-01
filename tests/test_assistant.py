@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 
@@ -67,4 +68,33 @@ def test_visual_result_is_candidate_and_unconfigured_model_fails_closed(tmp_path
     with pytest.raises(AssistantUnavailable):
         offline.assistant.observe(project.id, art.id)
     offline.close()
+
+
+def test_visual_observation_converts_tiff_to_png_for_model(tmp_path):
+    from PIL import Image
+
+    gateway = FakeGateway()
+    seen = {}
+
+    def capture(data, media):
+        seen["data"], seen["media"] = data, media
+        return gateway_image_url(data, media)
+
+    def gateway_image_url(data, media):
+        import base64
+
+        return f"data:{media};base64,{base64.b64encode(data).decode('ascii')}"
+
+    gateway.image_url = capture
+    rt = Runtime.create(Settings(data_dir=tmp_path), gateway=gateway)
+    project = Project(name="TIFF 观察")
+    rt.repo.put("project", project)
+    buffer = io.BytesIO()
+    Image.new("RGB", (96, 80), (128, 136, 144)).save(buffer, format="TIFF")
+    art = rt.review.save_original(project.id, "slab.TIFF", buffer.getvalue(), "scan")
+    assert art.media_type == "image/tiff"
+    observations = rt.assistant.observe(project.id, art.id)
+    assert len(observations) == 1 and observations[0].status == "candidate"
+    assert seen["media"] == "image/png" and seen["data"].startswith(b"\x89PNG\r\n\x1a\n")
+    rt.close()
 

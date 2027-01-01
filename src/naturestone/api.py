@@ -8,19 +8,22 @@ from urllib.parse import quote
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .application.runtime import Runtime
 from .config import Settings
-from .domain.errors import Forbidden, InvalidGeometry, NatureStoneError, NotFound
+from .domain.errors import Conflict, Forbidden, InvalidGeometry, NatureStoneError, NotFound
 from .domain.models import (
     ActionProposal,
     Artifact,
     Calibration,
+    DrawingAuditReport,
     EffectRequirement,
     EffectWeights,
     ExportBundle,
     LayoutPlan,
+    OriginalDxfJob,
+    OriginalDxfRevision,
     PartRevision,
     Project,
     Restriction,
@@ -34,6 +37,27 @@ from .infrastructure.ai_gateway import MultimodalGateway
 class ProjectInput(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     description: str = ""
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        name = value.strip()
+        if not name:
+            raise ValueError("项目名称不能为空")
+        return name
+
+
+class ProjectUpdateInput(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=300)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        name = value.strip()
+        if not name:
+            raise ValueError("项目名称不能为空")
+        return name
 
 
 class SlabInput(BaseModel):
@@ -67,6 +91,21 @@ class MoveInput(BaseModel):
     dy_um: int | None = None
     rotation_deg: Literal[0, 90, 180, 270] | None = None
     locked: bool | None = None
+
+
+class SlabMeasuredInput(BaseModel):
+    width_mm: float = Field(ge=50, le=10000)
+    height_mm: float = Field(ge=50, le=10000)
+    mean_lab: list[float] = Field(min_length=3, max_length=3)
+    vein_angle_deg: float = Field(ge=-180, le=180)
+    vein_strength: float = Field(ge=0, le=1)
+    color_variation: float = Field(ge=0, le=1)
+    note: str = Field(default="", max_length=300)
+
+
+class SlabSaveImageInput(BaseModel):
+    directory: str = Field(min_length=1, max_length=500)
+    filename: str = Field(min_length=1, max_length=180)
 
 
 class EffectInput(BaseModel):
@@ -114,6 +153,19 @@ class CleanupLabInput(BaseModel):
     sensitivity: float = Field(default=1.0, ge=0.2, le=3.0)
 
 
+class CleanupColorJudgmentInput(BaseModel):
+    decision: Literal["not_color_difference", "color_difference"]
+    note: str = Field(default="", max_length=300)
+
+
+class CleanupResetInput(BaseModel):
+    confirm: bool = False
+
+
+class OriginalDxfDeliveredInput(BaseModel):
+    filename: str = Field(min_length=1, max_length=180)
+
+
 def actor(x_user_id: str = Header(default="local"), x_user_role: str = Header(default="admin")) -> tuple[str, str]:
     if x_user_role not in {"admin", "editor", "reviewer", "viewer"}:
         raise Forbidden("未知角色")
@@ -132,9 +184,9 @@ def require_reviewer(who: tuple[str, str] = Depends(actor)) -> tuple[str, str]:
     return who
 
 
-def create_app(settings: Settings | None = None, gateway: MultimodalGateway | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, gateway: MultimodalGateway | None = None, codex_runner: object | None = None) -> FastAPI:
     cfg = settings or Settings.from_env()
-    runtime = Runtime.create(cfg, gateway)
+    runtime = Runtime.create(cfg, gateway, codex_runner)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -154,7 +206,7 @@ def create_app(settings: Settings | None = None, gateway: MultimodalGateway | No
 
     @app.get("/api/capabilities")
     def capabilities() -> dict:
-        return {"ai_configured": cfg.ai_enabled, "ai_model": cfg.ai_model if cfg.ai_enabled else None, "storage": "sqlite-local-artifacts", "formats": ["pdf", "dxf", "png", "jpg"], "geometry": "simple straight-edged exterior polygons, no holes or curves", "outputs": ["pdf", "dxf", "csv"]}
+        return {"ai_configured": cfg.ai_enabled, "ai_model": cfg.ai_model if cfg.ai_enabled else None, "local_codex_available": runtime.original_dxf.available, "storage": "sqlite-local-artifacts", "formats": ["pdf", "dxf", "png", "jpg", "jpeg", "tiff"], "geometry": "simple straight-edged exterior polygons, no holes or curves", "outputs": ["pdf", "dxf", "csv"]}
 
     @app.post("/api/projects")
     def create_project(body: ProjectInput, who: tuple[str, str] = Depends(require_editor)) -> Project:
@@ -166,6 +218,16 @@ def create_app(settings: Settings | None = None, gateway: MultimodalGateway | No
     def list_projects() -> list[Project]:
         return runtime.repo.list("project", Project)
 
+    @app.patch("/api/projects/{project_id}")
+    def update_project(project_id: str, body: ProjectUpdateInput, who: tuple[str, str] = Depends(require_editor)) -> Project:
+        project = _project(runtime, project_id)
+        project.name = body.name
+        if body.description is not None:
+            project.description = body.description.strip()
+        project.revision += 1
+        runtime.repo.put("project", project)
+        return project
+
     @app.get("/api/projects/{project_id}")
     def workspace(project_id: str) -> dict:
         project = _project(runtime, project_id)
@@ -176,7 +238,10 @@ def create_app(settings: Settings | None = None, gateway: MultimodalGateway | No
         observations = runtime.repo.list("observation", VisualObservation, project_id=project_id)
         exports = runtime.repo.list("export", ExportBundle, project_id=project_id)
         scan_cleanups = runtime.scan_cleanups.list(project_id)
-        return {"project": project, "parts": parts, "slabs": slabs, "effects": effects, "plans": plans, "observations": observations, "exports": exports, "scan_cleanups": scan_cleanups}
+        audit_reports = runtime.repo.list("audit_report", DrawingAuditReport, project_id=project_id)
+        original_dxf_jobs = runtime.original_dxf.jobs(project_id)
+        original_dxf_revisions = runtime.original_dxf.revisions(project_id)
+        return {"project": project, "parts": parts, "slabs": slabs, "effects": effects, "plans": plans, "observations": observations, "exports": exports, "scan_cleanups": scan_cleanups, "audit_reports": audit_reports, "original_dxf_jobs": original_dxf_jobs, "original_dxf_revisions": original_dxf_revisions}
 
     @app.get("/api/projects/{project_id}/scan-cleanups")
     def list_scan_cleanups(project_id: str) -> list:
@@ -206,6 +271,10 @@ def create_app(settings: Settings | None = None, gateway: MultimodalGateway | No
     def confirm_scan_lab(cleanup_id: str, who: tuple[str, str] = Depends(require_editor)) -> dict:
         return runtime.scan_cleanups.confirm_lab(cleanup_id, actor=who[0]).model_dump(mode="json")
 
+    @app.post("/api/scan-cleanups/{cleanup_id}/color-judgment")
+    def judge_scan_color_difference(cleanup_id: str, body: CleanupColorJudgmentInput, who: tuple[str, str] = Depends(require_editor)) -> dict:
+        return runtime.scan_cleanups.judge_color_difference(cleanup_id, body.decision, actor=who[0], note=body.note).model_dump(mode="json")
+
     @app.put("/api/scan-cleanups/{cleanup_id}/defects")
     def save_scan_defects(cleanup_id: str, body: CleanupDefectsInput, who: tuple[str, str] = Depends(require_editor)) -> dict:
         return runtime.scan_cleanups.save_defects(cleanup_id, [item.model_dump() for item in body.strokes], actor=who[0]).model_dump(mode="json")
@@ -215,23 +284,43 @@ def create_app(settings: Settings | None = None, gateway: MultimodalGateway | No
         return runtime.scan_cleanups.confirm(cleanup_id, actor=who[0]).model_dump(mode="json")
 
     @app.get("/api/scan-cleanups/{cleanup_id}/layers/{layer}")
-    def download_scan_layer(cleanup_id: str, layer: str) -> FileResponse:
+    def download_scan_layer(cleanup_id: str, layer: str) -> Response:
+        record = runtime.scan_cleanups.get(cleanup_id)
+        relative = record.layers.get(layer)
+        if layer == "final_effect_base" and record.status == "confirmed" and record.archive_base_sha256 and record.slab_revision_id:
+            return Response(content=runtime.scan_cleanups.render_archive_png(record.slab_revision_id), media_type="image/png", headers={"Cache-Control": "no-store"})
         path, media = runtime.scan_cleanups.layer_path(cleanup_id, layer)
         return FileResponse(path, media_type=media, headers={"Cache-Control": "no-store"})
 
+    @app.post("/api/scan-cleanups/{cleanup_id}/reopen")
+    def reopen_scan_cleanup(cleanup_id: str, who: tuple[str, str] = Depends(require_editor)) -> dict:
+        return runtime.scan_cleanups.reopen_archived(cleanup_id, actor=who[0]).model_dump(mode="json")
+
+    @app.post("/api/projects/{project_id}/scan-cleanups/reset")
+    def reset_project_scan_cleanups(project_id: str, body: CleanupResetInput, who: tuple[str, str] = Depends(require_editor)) -> dict:
+        _project(runtime, project_id)
+        if not body.confirm:
+            raise Conflict("清空全部扫描判定需要明确确认")
+        return runtime.scan_cleanups.reset_project_cleanups(project_id, actor=who[0])
+
     @app.post("/api/projects/{project_id}/artifacts")
-    async def upload_artifact(project_id: str, request: Request, kind: Literal["drawing", "scan", "reference"] = Query(...), filename: str = Query(..., max_length=200), who: tuple[str, str] = Depends(require_editor)) -> dict:
+    async def upload_artifact(project_id: str, request: Request, kind: Literal["drawing", "scan", "reference"] = Query(...), filename: str = Query(..., max_length=200), thread_id: str | None = Query(default=None), who: tuple[str, str] = Depends(require_editor)) -> dict:
         _project(runtime, project_id)
         filename = Path(filename or "upload.bin").name
         data = await request.body()
+        if kind == "drawing" and Path(filename).suffix.lower() == ".dxf":
+            artifact, parts, report = runtime.review.upload_dxf(project_id, filename, data)
+            job = runtime.original_dxf.ensure_job(project_id, artifact, report, parts, who[0], thread_id)
+            return {"artifact": artifact, "parts": parts, "observations": [], "audit_report": report, "original_dxf_job": job}
         artifact = runtime.review.save_original(project_id, filename, data, kind)
         result: dict = {"artifact": artifact, "parts": [], "observations": []}
         if artifact.media_type == "application/dxf":
             result["parts"] = runtime.review.intake_dxf(project_id, artifact)
+            result["audit_report"] = next((report for report in reversed(runtime.repo.list("audit_report", DrawingAuditReport, project_id=project_id)) if report.artifact_id == artifact.id), None)
         elif artifact.media_type == "application/pdf":
             result["observations"] = runtime.review.intake_pdf(project_id, artifact)
         elif kind in {"scan", "reference"} and not artifact.media_type.startswith("image/"):
-            raise InvalidGeometry("扫描图和效果参考必须是 PNG 或 JPEG")
+            raise InvalidGeometry("扫描图和效果参考必须是 JPEG、PNG 或 TIFF")
         return result
 
     @app.post("/api/parts/{part_id}/confirm")
@@ -241,6 +330,10 @@ def create_app(settings: Settings | None = None, gateway: MultimodalGateway | No
     @app.post("/api/parts/{part_id}/findings/{finding_id}")
     def decide_finding(part_id: str, finding_id: str, body: DecisionInput, who: tuple[str, str] = Depends(require_reviewer)) -> PartRevision:
         return runtime.review.decide_part_finding(part_id, finding_id, body.decision, who[0])
+
+    @app.post("/api/audit-reports/{report_id}/issues/{issue_index}/decision")
+    def decide_audit_issue(report_id: str, issue_index: int, body: DecisionInput, who: tuple[str, str] = Depends(require_reviewer)) -> DrawingAuditReport:
+        return runtime.review.decide_audit_issue(report_id, issue_index, body.decision, who[0])
 
     @app.post("/api/projects/{project_id}/slabs")
     def create_slab(project_id: str, body: SlabInput, who: tuple[str, str] = Depends(require_editor)) -> SlabRevision:
@@ -262,6 +355,26 @@ def create_app(settings: Settings | None = None, gateway: MultimodalGateway | No
     @app.post("/api/slabs/{slab_id}/confirm")
     def confirm_slab(slab_id: str, who: tuple[str, str] = Depends(require_editor)) -> SlabRevision:
         return runtime.slabs.confirm(slab_id, who[0])
+
+    @app.post("/api/slabs/{slab_id}/measured")
+    def correct_slab_measured(slab_id: str, body: SlabMeasuredInput, who: tuple[str, str] = Depends(require_editor)) -> SlabRevision:
+        slab = runtime.slabs.correct_measured(slab_id, width_mm=body.width_mm, height_mm=body.height_mm, mean_lab=body.mean_lab, vein_angle_deg=body.vein_angle_deg, vein_strength=body.vein_strength, color_variation=body.color_variation, actor=who[0], note=body.note)
+        if slab.scan_cleanup_id:
+            runtime.scan_cleanups.refresh_archive_display(slab.id)
+        return runtime.slabs.get(slab.id)
+
+    @app.get("/api/slabs/{slab_id}/archive-image")
+    def slab_archive_image(slab_id: str) -> Response:
+        slab = runtime.slabs.get(slab_id)
+        if not slab.scan_cleanup_id:
+            raise NotFound("未找到扫描实测大板")
+        return Response(content=runtime.scan_cleanups.render_archive_png(slab.id), media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/slabs/{slab_id}/save-image")
+    def save_slab_image(slab_id: str, body: SlabSaveImageInput, who: tuple[str, str] = Depends(require_editor)) -> dict:
+        slab = runtime.slabs.get(slab_id)
+        path = runtime.scan_cleanups.export_archive_image(slab.id, body.directory, body.filename)
+        return {"saved_to": str(path), "filename": path.name}
 
     @app.post("/api/projects/{project_id}/effects")
     def create_effect(project_id: str, body: EffectInput, who: tuple[str, str] = Depends(require_editor)) -> EffectRequirement:
@@ -315,7 +428,23 @@ def create_app(settings: Settings | None = None, gateway: MultimodalGateway | No
 
     @app.post("/api/conversations/{thread_id}/messages")
     def send_message(thread_id: str, body: MessageInput, who: tuple[str, str] = Depends(actor)) -> dict:
+        handled = runtime.original_dxf.handle_chat(thread_id, body.content, who[0])
+        if handled is not None:
+            return handled
         return runtime.assistant.send(thread_id, body.content, who[0])
+
+    @app.post("/api/original-dxf/jobs/{job_id}/generate")
+    def generate_original_dxf(job_id: str, who: tuple[str, str] = Depends(require_editor)) -> dict:
+        return runtime.original_dxf.generate(job_id, who[0])
+
+    @app.get("/api/original-dxf/revisions/{revision_id}/download")
+    def download_original_dxf_revision(revision_id: str) -> Response:
+        revision, data = runtime.original_dxf.revision_bytes(revision_id)
+        return Response(content=data, media_type="application/dxf", headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(revision.filename), "Cache-Control": "no-store"})
+
+    @app.post("/api/original-dxf/revisions/{revision_id}/delivered")
+    def original_dxf_delivered(revision_id: str, body: OriginalDxfDeliveredInput, who: tuple[str, str] = Depends(require_editor)) -> dict:
+        return runtime.original_dxf.mark_delivered(revision_id, body.filename, who[0])
 
     @app.post("/api/proposals/{proposal_id}/confirm")
     def confirm_proposal(proposal_id: str, who: tuple[str, str] = Depends(actor)) -> ActionProposal:

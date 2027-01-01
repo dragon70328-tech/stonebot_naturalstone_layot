@@ -11,6 +11,7 @@ from ezdxf import colors
 
 from ..domain.errors import Conflict
 from ..domain.geometry import area_mm2, placed_outline, placed_polygon, polygon, to_mm
+from ..domain.curve_ops import curved_geometry_polygon, transform_curved_geometry
 from ..domain.models import (
     ApprovalStatus,
     Artifact,
@@ -24,6 +25,7 @@ from ..domain.models import (
 )
 from ..infrastructure.repository import ArtifactStore, Repository
 from .planner import PlanningService
+from .curved_dxf import write_curved_geometry_to_modelspace
 
 
 class DeliveryService:
@@ -31,6 +33,12 @@ class DeliveryService:
         self.repo = repo
         self.artifacts = artifacts
         self.planner = planner
+
+    @staticmethod
+    def _placed_curved(part: PartRevision, item) -> object:
+        rotated = transform_curved_geometry(part.curved_geometry, rotation_mdeg=item.rotation_deg)
+        min_x, min_y, _, _ = curved_geometry_polygon(rotated, chord_tolerance_um=10.0).bounds
+        return transform_curved_geometry(part.curved_geometry, rotation_mdeg=item.rotation_deg, dx_um=item.dx_um - int(round(min_x)), dy_um=item.dy_um - int(round(min_y)))
 
     def finalize(self, plan_id: str, actor: str) -> tuple[LayoutPlan, ExportBundle]:
         plan = self.planner.get_plan(plan_id)
@@ -87,6 +95,11 @@ class DeliveryService:
                     msp.add_lwpolyline([(to_mm(p.x), to_mm(p.y)) for p in region.outline], close=True, dxfattribs={"layer": "RESTRICTED"})
         for item in plan.placements:
             part = parts[item.part_id]
+            if part.curved_geometry:
+                write_curved_geometry_to_modelspace(msp, self._placed_curved(part, item), outer_layer="PLACEMENTS", hole_prefix="PLACEMENTS_HOLE_")
+                shape = self.planner._placed_shape(part, item); pt = shape.representative_point()
+                label = msp.add_text(f"{part.code} | S:{slabs[item.slab_id].label} | R:{item.rotation_deg}", dxfattribs={"layer": "LABELS", "height": 35}); label.set_placement((pt.x / 1000, pt.y / 1000))
+                continue
             outline = placed_outline(part.outline, item)
             coords = [(to_mm(p.x), to_mm(p.y)) for p in outline]
             msp.add_lwpolyline(coords, close=True, dxfattribs={"layer": "PLACEMENTS"})
@@ -103,15 +116,23 @@ class DeliveryService:
         if doc.header.get("$INSUNITS") != 4:
             raise Conflict("DXF 回读单位不是毫米")
         polys = [e for e in doc.modelspace().query("LWPOLYLINE") if e.dxf.layer == "PLACEMENTS"]
-        if len(polys) != len(plan.placements):
-            raise Conflict("DXF 回读零件数量不一致")
         actual = []
         for entity in polys:
             pts = [(x * 1000, y * 1000) for x, y in entity.get_points("xy")]
             poly = polygon([Point(x=int(round(x)), y=int(round(y))) for x, y in pts])
             actual.append(poly.area / 1_000_000)
-        wanted = sorted(area_mm2(placed_outline(parts[p.part_id].outline, p)) for p in plan.placements)
-        if any(abs(a - b) > 0.01 for a, b in zip(sorted(actual), wanted)):
+        curved_expected = 0
+        straight_wanted = []
+        for placement in plan.placements:
+            part = parts[placement.part_id]
+            if part.curved_geometry:
+                curved_expected += len(part.curved_geometry.outer.segments) + sum(len(hole.segments) for hole in part.curved_geometry.holes)
+            else:
+                straight_wanted.append(area_mm2(placed_outline(part.outline, placement)))
+        native_curved = [entity for entity in doc.modelspace() if str(entity.dxf.layer).startswith("PLACEMENTS_HOLE_") or (entity.dxf.layer == "PLACEMENTS" and entity.dxftype() != "LWPOLYLINE")]
+        if len(native_curved) != curved_expected:
+            raise Conflict("DXF 回读曲线段数量与方案不一致")
+        if len(actual) != len(straight_wanted) or any(abs(a - b) > 0.01 for a, b in zip(sorted(actual), sorted(straight_wanted))):
             raise Conflict("DXF 回读面积与方案不一致")
 
     def _pdf(self, plan: LayoutPlan, parts: dict[str, PartRevision], slabs: dict[str, SlabRevision]) -> bytes:
@@ -139,10 +160,12 @@ class DeliveryService:
                 if item.slab_id != slab_id:
                     continue
                 part = parts[item.part_id]
-                outline = placed_outline(part.outline, item)
-                points = tx(outline)
-                page.draw_polyline(points, color=(0.08, 0.35, 0.27), fill=(0.84, 0.92, 0.88), width=1.2, closePath=True)
-                shape = polygon(outline)
+                shape = self.planner._placed_shape(part, item)
+                def tx_coords(coords):
+                    return [fitz.Point(ox + (x - minx) * scale, oy + (maxy - y) * scale) for x, y in coords]
+                page.draw_polyline(tx_coords(list(shape.exterior.coords)), color=(0.08, 0.35, 0.27), fill=(0.84, 0.92, 0.88), width=1.2, closePath=True)
+                for interior in shape.interiors:
+                    page.draw_polyline(tx_coords(list(interior.coords)), color=(0.08, 0.35, 0.27), fill=(1, 1, 1), width=1.0, closePath=True)
                 c = shape.centroid
                 page.insert_text((ox + (c.x - minx) * scale - 18, oy + (maxy - c.y) * scale), part.code, fontname="china-s", fontsize=8)
             if plan.metrics:
@@ -155,8 +178,7 @@ class DeliveryService:
         writer.writerow(["方案", "版本", "零件编号", "零件名称", "大板", "旋转角度", "宽mm", "高mm", "成品面积mm2", "锁定"])
         for item in sorted(plan.placements, key=lambda x: (x.slab_id, x.part_id)):
             part = parts[item.part_id]
-            outline = placed_outline(part.outline, item)
-            shape = polygon(outline)
+            shape = self.planner._placed_shape(part, item)
             minx, miny, maxx, maxy = shape.bounds
             writer.writerow([plan.id, plan.version, part.code, part.name, slabs[item.slab_id].label, item.rotation_deg, f"{(maxx-minx)/1000:.3f}", f"{(maxy-miny)/1000:.3f}", f"{shape.area/1e6:.2f}", "是" if item.locked else "否"])
         return output.getvalue().encode("utf-8-sig")

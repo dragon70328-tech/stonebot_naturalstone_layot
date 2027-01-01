@@ -4,13 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>NatureStone · 天然石材审图与排板</title>
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/scan_cleanup.css">
+  <link rel="stylesheet" href="/styles.css?v=20261227-project-title">
+  <link rel="stylesheet" href="/scan_cleanup.css?v=20261227-review-audit">
+  <link rel="stylesheet" href="/original_dxf.css?v=20261231-original-dxf">
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="/" aria-label="NatureStone 首页">
-      <span class="brand-mark"><i></i><i></i><i></i><i></i></span>
+      <img class="brand-logo" src="/stonebot_logo.png" alt="StoneBot" width="508" height="528">
       <span><strong>NatureStone</strong><small>天然石材审图与排板</small></span>
     </a>
     <div class="top-actions">
@@ -37,24 +38,24 @@
 
     <section id="projectView" class="hidden">
       <div class="project-heading">
-        <div><span class="eyebrow">项目工作台</span><h1 id="projectName"></h1><p id="projectDescription"></p></div>
+        <div class="project-title">
+          <div class="project-title-row"><h1 id="projectName"></h1><button type="button" class="project-rename-btn" id="renameProjectBtn" title="修改项目名称和说明"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M4 20h4l10.5-10.5-4-4L4 16v4Zm11.8-16.2 1.4-1.4a1.5 1.5 0 0 1 2.1 0l1.3 1.3a1.5 1.5 0 0 1 0 2.1l-1.4 1.4-3.4-3.4Z" fill="currentColor"/></svg>修改名称</button></div>
+          <p id="projectDescription"></p>
+        </div>
         <div class="flow-steps" id="flowSteps" aria-label="项目进度"></div>
       </div>
 
       <div class="workspace-grid">
         <div class="main-column">
           <section class="panel" id="drawingPanel">
-            <div class="panel-head"><div><span class="step-no">01</span><h2>图纸接收与审图</h2></div><label class="button secondary upload">上传 DXF / PDF<input id="drawingFile" type="file" accept=".dxf,.pdf"></label></div>
-            <p class="hint">DXF 实体直接成为几何候选；曲线和未闭合轮廓会阻塞确认并保留证据。PDF 文字先作为视觉观察候选。</p>
-            <div id="partsList" class="item-list empty-state">还没有图纸。上传一份 DXF 或 PDF 开始。</div>
+            <div class="panel-head"><div><span class="step-no">01</span><h2>图纸接收与审图</h2></div><label class="button secondary upload">上传 DXF<input id="drawingFile" type="file" accept=".dxf"></label></div>
           </section>
 
           <section class="panel" id="scanCleanupPanel">
             <div class="panel-head">
-              <div><span class="step-no">02</span><h2>大板扫描资料清理</h2><span class="cleanup-pre-tag">排板前置 · 独立存档</span></div>
-              <label class="button secondary upload">＋ 上传大板扫描<input id="scanCleanupFile" type="file" accept=".jpg,.jpeg,.png,image/jpeg,image/png"></label>
+              <div><span class="step-no">02</span><h2>大板扫描图清理</h2><span class="cleanup-pre-tag">排板前置 · 独立存档</span></div>
+              <div class="cleanup-head-actions"><button type="button" class="button ghost cleanup-reset-btn" id="cleanupResetAll" title="清空本项目全部扫描判定，重新上传后再次判定">↺ 一键清空本次判定</button><label class="button secondary upload" id="scanCleanupUpload" title="支持一次选择多张 JPEG、PNG 或 TIFF 大板扫描图"><span id="scanCleanupUploadText">＋ 上传大板扫描图（可多选）</span><input id="scanCleanupFile" type="file" accept=".jpg,.jpeg,.png,.tif,.tiff,image/jpeg,image/png,image/tiff" multiple></label></div>
             </div>
-            <p class="hint">先保留原始扫描，再识别准确尺寸与真实轮廓。轮廓识别后可用彩色标记笔人工标出瑕疵；Lab 底色差异先生成半透明复核色，人工确认后记录并默认隐藏，不写入最终取纹底图。所有图层保持原始像素尺寸。</p>
             <details class="cleanup-calibration">
               <summary>扫描标定参数 <span>189 号实物标尺已预填；新材料按实物刻度核对后修改</span></summary>
               <div class="cleanup-calibration-grid">
@@ -66,24 +67,13 @@
                 <span class="cleanup-calibration-note">每格对应实物 20 mm。非 189 的扫描须按自身刻度提供每格像素与零点；也可由 API 传入每像素毫米数。</span>
               </div>
             </details>
-            <div id="cleanupList" class="cleanup-list empty-state">还没有扫描清理档案。上传一张 JPEG 或 PNG 大板扫描图开始。</div>
+            <div id="cleanupList" class="cleanup-list empty-state">还没有扫描清理档案。上传一张或多张 JPEG、PNG 或 TIFF 大板扫描图开始。</div>
             <div id="cleanupEditor" class="cleanup-editor hidden"></div>
           </section>
 
           <section class="panel" id="slabPanel">
-            <div class="panel-head"><div><span class="step-no">03</span><h2>天然大板建档</h2></div><button class="button secondary" id="toggleSlabForm">＋ 录入大板</button></div>
-            <form id="slabForm" class="inline-form hidden">
-              <label>板号<input id="slabLabel" value="A01" required maxlength="30"></label>
-              <label>宽 mm<input id="slabWidth" type="number" value="1800" min="50" step="1" required></label>
-              <label>高 mm<input id="slabHeight" type="number" value="900" min="50" step="1" required></label>
-              <label>纹理角度 °<input id="veinAngle" type="number" value="20" min="-180" max="180"></label>
-              <label>纹理强度<input id="veinStrength" type="number" value="0.8" min="0" max="1" step="0.1"></label>
-              <label>色差波动<input id="colorVar" type="number" value="0.1" min="0" max="1" step="0.1"></label>
-              <label>L*<input id="labL" type="number" value="62" min="0" max="100" step="0.1"></label>
-              <label>a*<input id="labA" type="number" value="3" min="-100" max="100" step="0.1"></label>
-              <label>b*<input id="labB" type="number" value="5" min="-100" max="100" step="0.1"></label>
-              <button class="button primary" type="submit">保存为已标定草稿</button>
-            </form>
+            <div class="panel-head"><div><span class="step-no">03</span><h2>大板建档</h2><span class="cleanup-pre-tag">系统实测 · 人工审核</span></div></div>
+            <div id="archiveTray" class="archive-tray hidden"><div><strong>归档窗口</strong><span id="archiveTraySummary"></span><small>可先继续整理其他大板，全部完成后在归档窗口统一处理。</small></div><button type="button" class="button secondary" id="openArchiveWindowBtn">打开归档窗口</button></div>
             <div id="slabsList" class="slab-grid"></div>
           </section>
 
@@ -95,9 +85,9 @@
 
         <aside class="assistant-panel" id="assistantPanel">
           <div class="assistant-head"><div class="ai-orb"><span></span></div><div><h2>项目助手</h2><p id="assistantStatus">检查模型连接…</p></div></div>
-          <div id="assistantMessages" class="messages"><div class="message assistant">我会读取项目里的已确认零件、大板和方案。你可以问审图依据，也可以说“更重视连纹、尽量少用板”。所有业务调整都会先给你看草案。</div></div>
-          <form id="chatForm" class="composer"><textarea id="chatInput" rows="2" placeholder="例如：客厅优先连纹，出材也别太低…"></textarea><button class="button send" aria-label="发送">↑</button></form>
-          <p class="disclaimer">模型只提出候选与操作草案；不能确认尺寸、瑕疵、审图或定稿。</p>
+          <div id="assistantMessages" class="messages"><div class="message assistant">已连接本地 Codex。上传 DXF 后我会把审图分析发到这里；选择保存位置后生成原位 DXF，审阅后可直接回复“确认”或继续提出修改意见。</div></div>
+          <form id="chatForm" class="composer"><textarea id="chatInput" rows="2" placeholder="审阅后可回复“确认”，或在这里提出原位 DXF 修改意见…"></textarea><button class="button send" aria-label="发送">↑</button></form>
+          <p class="disclaimer">本地 Codex 只生成或修改原位 DXF；保存位置由你通过系统弹窗选择，最终确认只以你的明确回复为准。</p>
         </aside>
       </div>
     </section>
@@ -105,16 +95,58 @@
 
   <dialog id="projectDialog">
     <form method="dialog" id="projectForm">
-      <span class="eyebrow">新项目</span><h2>为一批石材建立独立档案</h2>
-      <label>项目名称<input id="newProjectName" required maxlength="120" placeholder="例如：悦府顶层 · 公共区域"></label>
+      <span class="eyebrow" id="projectDialogEyebrow">新项目</span><h2 id="projectDialogTitle">为一批石材建立独立档案</h2>
+      <label>项目名称<input id="newProjectName" required maxlength="120" autocomplete="off" placeholder="例如：悦府顶层 · 公共区域"></label>
       <label>说明<input id="newProjectDescription" maxlength="300" placeholder="部位、客户或交付批次（可选）"></label>
-      <div class="dialog-actions"><button value="cancel" class="button ghost">取消</button><button type="submit" value="default" class="button primary" id="submitProject">创建项目</button></div>
+      <div class="dialog-actions"><button type="button" class="button ghost" id="cancelProjectBtn">取消</button><button type="submit" class="button primary" id="submitProject">创建项目</button></div>
     </form>
   </dialog>
 
+  <dialog id="slabEditDialog" class="wide-dialog">
+    <form method="dialog" id="slabEditForm">
+      <span class="eyebrow">人工校正实测参数</span><h2 id="slabEditTitle">编辑大板档案</h2>
+      <p class="dialog-hint">仅当系统实测值与实际大板不符时修改。宽高校正会同步缩放真实轮廓与人工瑕疵避让区，保存后记录修订人和时间。</p>
+      <div class="slab-measure-edit">
+        <label>外接宽 mm<input id="slabEditWidth" type="number" min="50" max="10000" step="0.01" required></label>
+        <label>外接高 mm<input id="slabEditHeight" type="number" min="50" max="10000" step="0.01" required></label>
+        <label>恢复底色 L*<input id="slabEditL" type="number" min="0" max="100" step="0.01" required></label>
+        <label>恢复底色 a*<input id="slabEditA" type="number" min="-128" max="127" step="0.01" required></label>
+        <label>恢复底色 b*<input id="slabEditB" type="number" min="-128" max="127" step="0.01" required></label>
+        <label>纹理角度 °<input id="slabEditAngle" type="number" min="-180" max="180" step="0.01" required></label>
+        <label>纹理强度 0～1<input id="slabEditStrength" type="number" min="0" max="1" step="0.001" required></label>
+        <label>底色波动 0～1<input id="slabEditVariation" type="number" min="0" max="1" step="0.001" required></label>
+      </div>
+      <label>校正原因（可选）<input id="slabEditNote" maxlength="300" placeholder="例如：复尺后修正宽度；纹理角度按实际主纹方向修正"></label>
+      <div class="dialog-actions"><button type="button" class="button ghost" id="cancelSlabEdit">取消</button><button type="submit" class="button primary" id="submitSlabEdit">保存校正</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="slabSaveDialog" class="wide-dialog">
+    <form method="dialog" id="slabSaveForm">
+      <span class="eyebrow">保存带标注归档图</span><h2 id="slabSaveTitle">选择保存位置和文件名</h2>
+      <p class="dialog-hint" id="slabSaveHint">点击“选择文件夹…”打开本机文件夹选择器，选定目标位置；如需新建目录，可在下方填写相对子文件夹路径。保存时会逐级创建文件夹并写入 PNG 文件，扩展名会自动补全。</p>
+      <div class="save-field"><label for="slabSaveDirectory">保存文件夹</label><div class="save-path-field"><input id="slabSaveDirectory" readonly placeholder="请点击右侧“选择文件夹…”" autocomplete="off"><button type="button" class="button secondary" id="pickSlabSaveDirectory">选择文件夹…</button></div></div>
+      <label>新建子文件夹（可选）<input id="slabSaveSubfolder" maxlength="300" autocomplete="off" placeholder="例如：大板归档\B组；不填则直接保存到所选文件夹"></label>
+      <label>文件名<input id="slabSaveFilename" required maxlength="180" autocomplete="off" placeholder="例如：189_鱼肚白_实测档案.png"></label>
+      <p class="save-error hidden" id="slabSaveError" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="button ghost" id="cancelSlabSave">取消</button><button type="submit" class="button primary" id="submitSlabSave">保存图片</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="archiveWindowDialog" class="wide-dialog archive-window-dialog">
+    <div class="archive-window-body">
+      <span class="eyebrow">延迟归档 · 统一处理</span><h2>归档窗口</h2>
+      <p class="dialog-hint">整板清理确认后的大板先暂存在这里，可关闭窗口继续整理。每张大板可单独选择保存位置；全部确定后点击一次“统一归档所选”，系统会逐张写入各自位置。成功的移出暂存，失败的保留并显示原因。</p>
+      <div id="archiveQueueList" class="archive-queue-list"></div>
+      <p class="save-error hidden" id="archiveQueueError" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="button ghost" id="closeArchiveWindowBtn">稍后归档</button><button type="button" class="button primary" id="runArchiveBatchBtn">统一归档所选</button></div>
+    </div>
+  </dialog>
+
   <div id="toast" class="toast" role="status"></div>
-  <script src="/app.js" defer></script>
-  <script src="/scan_cleanup.js" defer></script>
+  <script src="/original_dxf.js?v=20270101-assistant-only" defer></script>
+  <script src="/app.js?v=20270101-assistant-only" defer></script>
+  <script src="/scan_cleanup.js?v=20261227-tiff" defer></script>
 </body>
 </html>
 

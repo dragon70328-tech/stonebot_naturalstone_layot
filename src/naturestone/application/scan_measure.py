@@ -371,7 +371,108 @@ def manual_scale_calibration(*, mm_per_px_x: float, mm_per_px_y: float, origin_x
     return ScanCalibration(axis(origin_x_px, mm_per_px_x), axis(origin_y_px, mm_per_px_y), mode="manual_pixel_scale")
 
 
-def measure_scan(source: str | Path, output_dir: str | Path, *, threshold: int = 128, simplify_px: float = 0.25, pixels_per_tick: float | None = 10.5144, origin_x_px: float = 36.69881994, origin_y_px: float = 1241.6519432, mm_per_px_x: float | None = None, mm_per_px_y: float | None = None, roi: tuple[int, int, int, int] | None = None, seed: tuple[int, int] | None = None) -> dict[str, Any]:
+def _annotation_font(px: int) -> ImageFont.ImageFont:
+    font_path = Path(r"C:\Windows\Fonts\msyh.ttc")
+    return ImageFont.truetype(str(font_path), px) if font_path.exists() else ImageFont.load_default()
+
+
+def _wrap_annotation_text(text: str, draw: ImageDraw.ImageDraw, font: ImageFont.ImageFont, max_width: int) -> list[str]:
+    rows: list[str] = []
+    for paragraph in text.replace("　", " ").split("\n"):
+        current = ""
+        for token in paragraph.split():
+            candidate = (current + " " + token).strip()
+            if draw.textlength(candidate, font=font) <= max_width:
+                current = candidate
+                continue
+            if current:
+                rows.append(current.rstrip())
+                current = ""
+            for char in token:
+                if current and draw.textlength(current + char, font=font) > max_width:
+                    rows.append(current)
+                    current = char
+                else:
+                    current += char
+        if current:
+            rows.append(current.rstrip())
+    return [row for row in rows if row]
+
+
+def _draw_measurement_notes(image: Image.Image, *, title: str, details: list[str], outline_px: list[tuple[float, float]]) -> dict[str, Any]:
+    """只在真实轮廓外接框之外绘制说明；顶部放不下时转入左右空白竖带并换行。"""
+    width, height = image.size
+    if not outline_px:
+        return {"placement": "none", "panel_bbox": None}
+    draw = ImageDraw.Draw(image)
+    min_x, max_x = min(float(p[0]) for p in outline_px), max(float(p[0]) for p in outline_px)
+    min_y, max_y = min(float(p[1]) for p in outline_px), max(float(p[1]) for p in outline_px)
+    edge = max(8, int(width * 0.0045))
+    title_font = _annotation_font(max(24, int(width * 0.016)))
+    detail_font = _annotation_font(max(18, int(width * 0.012)))
+    sections = [(title, title_font, (116, 242, 168)), *[(text, detail_font, (255, 197, 100) if index == 0 else (255, 190, 83)) for index, text in enumerate(details)]]
+    # 顶部暗边足够时横排，并加不透明深色底板保证标尺或纹理不会干扰阅读。
+    boxes = [draw.textbbox((0, 0), text, font=item_font) for text, item_font, _ in sections]
+    widths = [box[2] - box[0] for box in boxes]
+    heights = [box[3] - box[1] for box in boxes]
+    pad_x, pad_y, gap = max(16, int(width * 0.014)), max(10, int(height * 0.009)), max(6, int(height * 0.005))
+    panel_w = max(widths) + pad_x * 2
+    panel_h = sum(heights) + gap * (len(sections) - 1) + pad_y * 2
+    if edge + panel_h + edge <= min_y and panel_w + edge * 2 <= width:
+        left, top = edge + 4, edge + 4
+        right, bottom = left + panel_w, top + panel_h
+        draw.rounded_rectangle((left, top, right, bottom), radius=max(8, int(width * 0.006)), fill=(12, 18, 16))
+        x, y = left + pad_x, top + pad_y
+        for index, (text, item_font, color) in enumerate(sections):
+            box = boxes[index]
+            draw.text((x - box[0], y - box[1]), text, font=item_font, fill=color)
+            y += heights[index] + gap
+        return {"placement": "top", "panel_bbox": [left, top, right, bottom], "font_sizes": [max(24, int(width * 0.016)), max(18, int(width * 0.012))]}
+
+    # 顶部余量不足（如 200 号板仅约 44 px）：移到轮廓外较宽的侧边暗带，逐行换行。
+    right_margin, left_margin = width - max_x, min_x
+    side = "right" if right_margin >= left_margin else "left"
+    band_width = int(math.floor(right_margin if side == "right" else left_margin)) - edge * 2
+    if band_width < 80:
+        return {"placement": "none", "panel_bbox": None}
+    compact = band_width < 180
+    title_px = max(18, int(width * (0.010 if compact else 0.013)))
+    detail_px = max(14, int(width * (0.008 if compact else 0.010)))
+    side_title_font, side_detail_font = _annotation_font(title_px), _annotation_font(detail_px)
+    side_pad = max(7, int(width * (0.004 if compact else 0.008)))
+    content_width = max(60, band_width - side_pad * 2)
+    side_sections = [
+        (_wrap_annotation_text(title, draw, side_title_font, content_width), side_title_font, (116, 242, 168)),
+        *[(_wrap_annotation_text(text, draw, side_detail_font, content_width), side_detail_font, (255, 197, 100) if index == 0 else (255, 190, 83)) for index, text in enumerate(details)],
+    ]
+    detail_sample = draw.textbbox((0, 0), "国Ag", font=side_detail_font)
+    title_sample = draw.textbbox((0, 0), "国Ag", font=side_title_font)
+    detail_step = max(detail_px + 2, int((detail_sample[3] - detail_sample[1]) * 1.4))
+    title_step = max(title_px + 4, int((title_sample[3] - title_sample[1]) * 1.34))
+    side_gap = max(5, int(height * 0.004))
+    total_h = side_pad * 2 + sum((title_step if item_font is side_title_font else detail_step) * len(rows) for rows, item_font, _ in side_sections) + side_gap * (len(side_sections) - 1)
+    if total_h + edge * 2 > height:
+        return {"placement": "none", "panel_bbox": None}
+    if side == "right":
+        left = int(math.ceil(max_x)) + edge
+    else:
+        left = edge
+    panel_w = min(band_width, width - edge - left)
+    top = max(edge, min(int(height * 0.08), height - edge - total_h))
+    right, bottom = left + panel_w, top + total_h
+    draw.rounded_rectangle((left, top, right, bottom), radius=max(7, int(width * 0.005)), fill=(12, 18, 16))
+    y = top + side_pad
+    for section_index, (rows, item_font, color) in enumerate(side_sections):
+        step = title_step if item_font is side_title_font else detail_step
+        for row in rows:
+            draw.text((left + side_pad, y), row, font=item_font, fill=color)
+            y += step
+        if section_index < len(side_sections) - 1:
+            y += side_gap
+    return {"placement": side, "panel_bbox": [left, top, right, bottom], "font_sizes": [title_px, detail_px]}
+
+
+def measure_scan(source: str | Path, output_dir: str | Path, *, threshold: int = 128, simplify_px: float = 0.25, pixels_per_tick: float | None = 10.5144, origin_x_px: float = 36.69881994, origin_y_px: float = 1241.6519432, mm_per_px_x: float | None = None, mm_per_px_y: float | None = None, roi: tuple[int, int, int, int] | None = None, seed: tuple[int, int] | None = None, annotation_title: str | None = None) -> dict[str, Any]:
     """执行完整测量并写出绿线图、透明清洗图、掩膜、顶点 CSV 与 JSON。
 
     所有图片产物保持输入扫描的原始像素尺寸。默认标定与 ROI 继续适配 189 号
@@ -434,14 +535,16 @@ def measure_scan(source: str | Path, output_dir: str | Path, *, threshold: int =
         overlay_draw.line(inner, fill=(255, 166, 35, 255), width=5, joint="curve")
     overlay = overlay_hi.resize(rgb_image.size, Image.Resampling.LANCZOS)
     annotated = Image.alpha_composite(rgb_image.convert("RGBA"), overlay).convert("RGB")
-    draw = ImageDraw.Draw(annotated)
-    font_path = Path(r"C:\Windows\Fonts\msyh.ttc")
-    title_font = ImageFont.truetype(str(font_path), 30) if font_path.exists() else ImageFont.load_default()
-    detail_font = ImageFont.truetype(str(font_path), 23) if font_path.exists() else ImageFont.load_default()
-    draw.text((96, 43), f"{stem} · 天然大板轮廓测量", font=title_font, fill=(0, 224, 104))
     usable_area_mm2 = float(result["usable_area_mm2"])
-    draw.text((96, 91), f"外接尺寸 {width:.0f} × {height:.0f} mm   板面净面积 {area_mm2 / 1_000_000:.4f} m²", font=detail_font, fill=(194, 242, 212))
-    draw.text((96, 132), f"橙线内侧为可切割区：轮廓向内 {CONTOUR_INSET_MM:g} mm · 可用面积 {usable_area_mm2 / 1_000_000:.4f} m²", font=detail_font, fill=(255, 190, 83))
+    annotation_layout = _draw_measurement_notes(
+        annotated,
+        title=f"{annotation_title or stem} · 天然大板轮廓测量",
+        details=[
+            f"外接尺寸 {width:.0f} × {height:.0f} mm   板面净面积 {area_mm2 / 1_000_000:.4f} m²",
+            f"橙线内侧为可切割区：轮廓向内 {CONTOUR_INSET_MM:g} mm · 可用面积 {usable_area_mm2 / 1_000_000:.4f} m²",
+        ],
+        outline_px=[(float(x), float(y)) for x, y in result["pixels"]],
+    )
     annotated.save(annotated_path, optimize=True)
 
     # 用 4 倍超采样多边形生成抗锯齿透明边缘；板面保留原扫描像素以保留纹理。
@@ -525,6 +628,7 @@ def measure_scan(source: str | Path, output_dir: str | Path, *, threshold: int =
         },
         "rule": {"id": RULE_CONTOUR_INSET, "description": f"大板可切割区域为确认轮廓向内偏移 {CONTOUR_INSET_MM:g} mm；净面积不计入该边部退让。", "mandatory": True},
         "outputs": {"annotated": str(annotated_path), "cleaned": str(cleaned_path), "mask": str(mask_path), "usable_mask": str(usable_mask_path), "vertices_csv": str(csv_path), "usable_vertices_csv": str(usable_csv_path), "report": str(json_path)},
+        "annotation_layout": annotation_layout,
     }
     json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report

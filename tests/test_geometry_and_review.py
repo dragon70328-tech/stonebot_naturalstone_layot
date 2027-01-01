@@ -19,8 +19,11 @@ def test_dxf_is_untrusted_candidate_until_human_confirm(runtime, project):
     artifact = runtime.review.save_original(project.id, "bad.dxf", dxf_bytes(include_bad=True), "drawing")
     parts = runtime.review.intake_dxf(project.id, artifact)
     assert len(parts) == 4
-    bad = [p for p in parts if p.findings]
+    bad = [p for p in parts if any(f.severity == "error" for f in p.findings)]
     assert len(bad) == 2
+    assert {f.rule_id for p in bad for f in p.findings if f.severity == "error"} == {"geometry.unsupported-curve", "geometry.open-contour"}
+    # 两块有效板在原图上互相重叠，完整审图会同时给出不阻塞确认的警告。
+    assert all(any(f.rule_id == "geometry.overlap" and f.severity == "warning" for f in p.findings) for p in parts if p not in bad)
     assert all(p.status == "candidate" for p in parts)
     assert all(p.confirmed_by is None for p in parts)
     with pytest.raises(Conflict):

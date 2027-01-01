@@ -77,9 +77,12 @@ def main() -> None:
         uploaded_scan = call("POST", f"/api/projects/{project['id']}/scan-cleanups", params={"filename": f"{label[:3]}_演示扫描.png", "label": label}, content=sample_scan(base, accent), headers={**HEADERS, "Content-Type": "application/octet-stream"})
         cleanup_id = uploaded_scan["cleanup"]["id"]
         call("POST", f"/api/scan-cleanups/{cleanup_id}/lab/confirm")
+        call("POST", f"/api/scan-cleanups/{cleanup_id}/color-judgment", json={"decision": "not_color_difference", "note": "演示数据：板内底色自然变化可接受"})
         if with_defect:
             call("PUT", f"/api/scan-cleanups/{cleanup_id}/defects", json={"strokes": [{"kind": "crack", "width_px": 18, "points": [[1480, 910], [1535, 890], [1590, 875], [1640, 885]], "note": "演示：人工标记细裂"}]})
-        call("POST", f"/api/scan-cleanups/{cleanup_id}/confirm")
+        scanned = call("POST", f"/api/scan-cleanups/{cleanup_id}/confirm")
+        # 系统已自动填入实测尺寸和表面参数，演示脚本模拟人工审核通过。
+        call("POST", f"/api/slabs/{scanned['slab_revision_id']}/confirm")
     effect = call("POST", f"/api/projects/{project['id']}/effects", json={"name": "公共区 · 同矿色系与连纹优先", "weights": {"color": 0.28, "vein": 0.27, "continuity": 0.25, "yield_focus": 0.2}, "all_same_direction": True, "notes": ["优先使用同一矿口色系", "纹理方向作为硬约束", "允许跨板衔接，分别统计各板出材"]})
     call("POST", f"/api/effects/{effect['id']}/confirm")
     plans = []

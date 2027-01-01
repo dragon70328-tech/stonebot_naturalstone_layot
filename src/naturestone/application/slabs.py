@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Callable, Literal
 
 from ..domain.errors import Conflict, InvalidGeometry, NotFound
 from ..domain.geometry import mm, normalize, polygon
@@ -11,13 +11,15 @@ from ..domain.models import (
     Restriction,
     SlabRevision,
     SurfaceFeatures,
+    utcnow,
 )
 from ..infrastructure.repository import Repository
 
 
 class SlabService:
-    def __init__(self, repo: Repository):
+    def __init__(self, repo: Repository, *, on_confirmed: Callable[[str], object] | None = None):
         self.repo = repo
+        self.on_confirmed = on_confirmed
 
     def create_draft(
         self,
@@ -84,6 +86,39 @@ class SlabService:
             polygon(region.outline)
         slab.status = ApprovalStatus.CONFIRMED
         slab.confirmed_by = actor
+        self.repo.put("slab", slab)
+        if self.on_confirmed is not None:
+            self.on_confirmed(slab.id)
+        return slab
+
+    def correct_measured(self, slab_revision_id: str, *, width_mm: float, height_mm: float, mean_lab: list[float], vein_angle_deg: float, vein_strength: float, color_variation: float, actor: str, note: str = "") -> SlabRevision:
+        """人工校正实测参数；用于纠正自动识别偏差，并记录修订人和时间。"""
+        slab = self.get(slab_revision_id)
+        if not (50.0 <= width_mm <= 10_000.0 and 50.0 <= height_mm <= 10_000.0):
+            raise InvalidGeometry("实测宽高应在50到10000 mm之间")
+        if len(mean_lab) != 3 or not (0.0 <= float(mean_lab[0]) <= 100.0) or not (-128.0 <= float(mean_lab[1]) <= 127.0) or not (-128.0 <= float(mean_lab[2]) <= 127.0):
+            raise InvalidGeometry("Lab颜色参数超出有效范围")
+        if not (-180.0 <= vein_angle_deg <= 180.0):
+            raise InvalidGeometry("纹理角度应在-180到180度之间")
+        if not (0.0 <= vein_strength <= 1.0) or not (0.0 <= color_variation <= 1.0):
+            raise InvalidGeometry("纹理强度和底色波动应在0到1之间")
+        shape = polygon(slab.outline); min_x, min_y, max_x, max_y = shape.bounds
+        old_width, old_height = max_x - min_x, max_y - min_y
+        if old_width <= 0 or old_height <= 0:
+            raise InvalidGeometry("大板轮廓尺寸无效")
+        target_width, target_height = int(round(width_mm * 1000)), int(round(height_mm * 1000))
+        scale_x, scale_y = target_width / old_width, target_height / old_height
+
+        def adjust(points):
+            return [Point(x=int(round(min_x + (point.x - min_x) * scale_x)), y=int(round(min_y + (point.y - min_y) * scale_y))) for point in points]
+
+        # 轮廓与限制区处于同一毫米坐标系，一起按外接边界缩放，避让区随板同步校正。
+        slab.outline = adjust(slab.outline)
+        for region in slab.restrictions:
+            region.outline = adjust(region.outline)
+        slab.measured_width_um, slab.measured_height_um = target_width, target_height
+        slab.surface = SurfaceFeatures(mean_lab=[float(v) for v in mean_lab], vein_angle_deg=float(vein_angle_deg), vein_strength=float(vein_strength), color_variation=float(color_variation), source="measured")
+        slab.corrected_by, slab.corrected_at, slab.correction_note = actor, utcnow(), note.strip()[:300]
         self.repo.put("slab", slab)
         return slab
 

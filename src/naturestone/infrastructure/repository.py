@@ -4,7 +4,7 @@ import json
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import Generic, Iterable, TypeVar
 
 from pydantic import BaseModel
 
@@ -36,15 +36,24 @@ class Repository:
         self._db.commit()
 
     def put(self, kind: str, model: BaseModel, *, project_id: str | None = None) -> None:
-        data = model.model_dump(mode="json")
-        pid = project_id or data.get("project_id") or data.get("id", "")
-        revision = int(data.get("revision", data.get("version", 1)))
+        self.put_many([(kind, model, project_id)])
+
+    def put_many(self, records: Iterable[tuple[str, BaseModel, str | None]]) -> None:
+        """在同一次提交中写入一组记录，避免图纸登记、零件和审图报告只落下一部分。"""
+        rows: list[tuple[str, str, str, int, str]] = []
+        for kind, model, project_id in records:
+            data = model.model_dump(mode="json")
+            pid = project_id or data.get("project_id") or data.get("id", "")
+            revision = int(data.get("revision", data.get("version", 1)))
+            rows.append((kind, data["id"], pid, revision, json.dumps(data, ensure_ascii=False)))
+        if not rows:
+            return
         with self._lock, self._db:
-            self._db.execute(
+            self._db.executemany(
                 "INSERT INTO records(kind,id,project_id,revision,payload) VALUES(?,?,?,?,?) "
                 "ON CONFLICT(kind,id) DO UPDATE SET project_id=excluded.project_id,"
                 "revision=excluded.revision,payload=excluded.payload",
-                (kind, data["id"], pid, revision, json.dumps(data, ensure_ascii=False)),
+                rows,
             )
 
     def get(self, kind: str, model: type[T], record_id: str) -> T | None:

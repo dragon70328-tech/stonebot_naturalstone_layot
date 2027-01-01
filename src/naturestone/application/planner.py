@@ -6,6 +6,8 @@ import math
 from collections import Counter, defaultdict
 
 from shapely.geometry import Polygon
+from shapely.affinity import translate
+from shapely.ops import unary_union
 from shapely.prepared import prep
 
 from ..domain.errors import Conflict, InvalidGeometry, NotFound
@@ -30,12 +32,14 @@ from ..domain.models import (
     SlabRevision,
 )
 from ..domain.scan_cleanup import ScanCleanupRecord
+from ..domain.curved_planning import placed_curved_polygon
 from ..infrastructure.repository import Repository
 
 CONTOUR_INSET_MM = 5.0
 MARGIN_UM = 5_000  # cut.contour-inset-5mm：可切割区的硬边界，不参与优化权衡
 KERF_UM = 5_000
 SEARCH_STEP_UM = 10_000
+CURVE_CHORD_TOLERANCE_UM = 10.0
 
 
 def _digest(value) -> str:
@@ -52,6 +56,24 @@ class PlanningService:
         self.repo = repo
         self.margin_um = margin_um
         self.kerf_um = kerf_um
+
+    @staticmethod
+    def _eligible(part: PartRevision) -> bool:
+        return part.status == ApprovalStatus.CONFIRMED and bool(part.outline or part.curved_geometry)
+
+    def _local_shape(self, part: PartRevision, rotation: int) -> Polygon:
+        if part.outline:
+            return polygon(normalize(part.outline, rotation))
+        if not part.curved_geometry:
+            raise InvalidGeometry("零件缺少可排板几何")
+        shape = placed_curved_polygon(part.curved_geometry, rotation_mdeg=rotation * 1000, chord_tolerance_um=CURVE_CHORD_TOLERANCE_UM)
+        min_x, min_y, _, _ = shape.bounds
+        return translate(shape, xoff=-min_x, yoff=-min_y)
+
+    def _placed_shape(self, part: PartRevision, placement: Placement) -> Polygon:
+        if part.outline:
+            return placed_polygon(part.outline, placement)
+        return translate(self._local_shape(part, placement.rotation_deg), xoff=placement.dx_um, yoff=placement.dy_um)
 
     def create_default_effect(self, project_id: str, actor: str) -> EffectRequirement:
         existing = [e for e in self.repo.list("effect", EffectRequirement, project_id=project_id) if e.status == ApprovalStatus.CONFIRMED]
@@ -88,7 +110,7 @@ class PlanningService:
     def generate(self, project_id: str, strategy: str, effect_id: str | None = None, actor: str = "local") -> LayoutPlan:
         if strategy not in {"yield", "balanced", "effect"}:
             raise InvalidGeometry("未知排板策略")
-        parts = [p for p in self.repo.list("part", PartRevision, project_id=project_id) if p.status == ApprovalStatus.CONFIRMED and p.outline]
+        parts = [p for p in self.repo.list("part", PartRevision, project_id=project_id) if self._eligible(p)]
         # 排板硬门：只接受由已确认扫描清理资料生成的大板版本。手工演示大板
         # 仍可存档和查看，但不能成为新排板输入，也不能绕过瑕疵避让。
         confirmed_slabs = [s for s in self.repo.list("slab", SlabRevision, project_id=project_id) if s.status == ApprovalStatus.CONFIRMED]
@@ -97,19 +119,19 @@ class PlanningService:
             if not slab.scan_cleanup_id:
                 continue
             cleanup = self.repo.get("scan_cleanup", ScanCleanupRecord, slab.scan_cleanup_id)
-            if cleanup and cleanup.project_id == project_id and cleanup.status == "confirmed" and cleanup.slab_revision_id == slab.id:
+            if cleanup and cleanup.project_id == project_id and cleanup.status == "confirmed" and cleanup.slab_revision_id == slab.id and cleanup.color_difference_judgment.status == "not_color_difference":
                 slabs.append(slab)
         if not parts:
             raise Conflict("没有已确认的可排零件")
         if not slabs:
-            raise Conflict("没有完成扫描资料清理并人工确认的大板；排板前必须先在“大板扫描资料清理”中确认原图、真实轮廓、Lab 底色和人工瑕疵")
+            raise Conflict("没有完成大板扫描图清理、经人工判定为非色差板的大板；排板前必须先在“大板扫描图清理”中确认原图、真实轮廓、Lab 底色、人工瑕疵及单板是否算色差板，被判为色差板的大板不进入常规排板库存")
         effect = self.get_effect(effect_id) if effect_id else self.create_default_effect(project_id, actor)
         if effect.project_id != project_id or effect.status != ApprovalStatus.CONFIRMED:
             raise Conflict("排板只能使用本项目已确认的效果要求")
         self._validate_effect(effect)
         part_by_id = {p.id: p for p in parts}
         relevant = [part_by_id[p.id] for p in sorted(parts, key=lambda p: p.id)] + sorted(slabs, key=lambda s: s.id) + [effect]
-        digest = _digest({"inputs": [x.model_dump(mode="json") for x in relevant], "strategy": strategy, "margin_um": self.margin_um, "rule": "cut.contour-inset-5mm", "kerf_um": self.kerf_um, "engine": "greedy-v1"})
+        digest = _digest({"inputs": [x.model_dump(mode="json") for x in relevant], "strategy": strategy, "margin_um": self.margin_um, "rule": "cut.contour-inset-5mm", "joint_mode": "common-edge-zero-gap", "kerf_um": self.kerf_um, "curve_chord_tolerance_um": CURVE_CHORD_TOLERANCE_UM, "engine": "greedy-v3-common-edge"})
         cached = next((p for p in self.repo.list("plan", LayoutPlan, project_id=project_id) if p.input_digest == digest and p.status == "candidate"), None)
         if cached:
             return cached
@@ -145,8 +167,8 @@ class PlanningService:
             if chosen is None:
                 raise Conflict(f"无法在不放宽约束的情况下放入零件 {part.code}；请补充大板或解除要求")
             slab, placement = chosen
-            expanded = placed_polygon(part.outline, placement).buffer(self.kerf_um / 2)
-            placed[slab.id].append((placed_polygon(part.outline, placement), expanded))
+            shape = self._placed_shape(part, placement)
+            placed[slab.id].append((shape, shape))
             placements.append(placement)
         plan = LayoutPlan(project_id=project_id, input_digest=digest, strategy=strategy, placements=placements, effect_requirement_id=effect.id, effect_requirement_revision=effect.revision)
         issues, metrics, scores = self.evaluate(plan)
@@ -163,7 +185,7 @@ class PlanningService:
 
     def _order_parts(self, parts: list[PartRevision], effect: EffectRequirement, strategy: str) -> list[PartRevision]:
         by_id = {p.id: p for p in parts}
-        area = {p.id: polygon(p.outline).area for p in parts}
+        area = {p.id: self._local_shape(p, 0).area for p in parts}
         if strategy != "effect":
             return sorted(parts, key=lambda p: (-area[p.id], p.id))
         linked = {x.part_id for pair in effect.pairings for x in (pair.left, pair.right)}
@@ -210,20 +232,22 @@ class PlanningService:
             return None
         minx, miny, maxx, maxy = usable.bounds
         prepared_usable = prep(usable)
+        forbidden = [polygon(region.outline).buffer(self.margin_um) for region in slab.restrictions if region.status == ApprovalStatus.CONFIRMED]
         best: Placement | None = None
         for rotation in rotations:
-            local = polygon(normalize(part.outline, rotation))
+            local = self._local_shape(part, rotation)
             _, _, width, height = local.bounds
-            if width + 2 * self.margin_um > maxx - minx or height + 2 * self.margin_um > maxy - miny:
+            if width > maxx - minx or height > maxy - miny:
                 continue
             y = int(miny)
             while y + height <= maxy:
                 x = int(minx)
                 while x + width <= maxx:
                     trial = Placement(part_id=part.id, slab_id=slab.id, rotation_deg=rotation, dx_um=x, dy_um=y)
-                    shape = placed_polygon(part.outline, trial)
-                    expanded = shape.buffer(self.kerf_um / 2)
-                    if prepared_usable.contains(expanded) and not any(expanded.intersection(other[1]).area > 1 for other in occupied):
+                    shape = self._placed_shape(part, trial)
+                    # 默认无特殊要求：从可加工区左下角开始先向右、再逐层向上；成品轮廓允许零间距共边，
+                    # 只禁止真实面积重叠。共边切割线由同一刀通切，不再人为预留半锯缝间隙。
+                    if prepared_usable.contains(shape) and not any(shape.intersects(zone) for zone in forbidden) and not any(shape.intersection(other[0]).area > 1 for other in occupied):
                         if best is None or (y, x, rotation) < (best.dy_um, best.dx_um, best.rotation_deg):
                             best = trial
                         break
@@ -273,18 +297,17 @@ class PlanningService:
         all_parts = {p.id: p for p in self.repo.list("part", PartRevision, project_id=plan.project_id)}
         all_slabs = {s.id: s for s in self.repo.list("slab", SlabRevision, project_id=plan.project_id)}
         effect = self.get_effect(plan.effect_requirement_id) if plan.effect_requirement_id else self.create_default_effect(plan.project_id, "system")
-        expected = [p.id for p in all_parts.values() if p.status == ApprovalStatus.CONFIRMED and p.outline]
+        expected = [p.id for p in all_parts.values() if self._eligible(p)]
         counts = Counter(p.part_id for p in plan.placements)
         for pid in expected:
             if counts[pid] != 1:
                 issues.append(f"零件 {pid} 必须且只能放置一次")
         placed_shapes: dict[str, Polygon] = {}
-        expanded_shapes: dict[str, Polygon] = {}
         by_slab: dict[str, list[str]] = defaultdict(list)
         used_slabs: set[str] = set()
         for item in plan.placements:
             part, slab = all_parts.get(item.part_id), all_slabs.get(item.slab_id)
-            if not part or part.status != ApprovalStatus.CONFIRMED or not part.outline:
+            if not part or not self._eligible(part):
                 issues.append(f"摆放引用未确认或不存在零件 {item.part_id}")
                 continue
             if not slab or slab.status != ApprovalStatus.CONFIRMED or not slab.calibration.usable:
@@ -293,25 +316,25 @@ class PlanningService:
             if item.rotation_deg not in self._rotations(part):
                 issues.append(f"{part.code} 的旋转 {item.rotation_deg}° 不符合加工方向")
             try:
-                shape = placed_polygon(part.outline, item)
+                shape = self._placed_shape(part, item)
             except ValueError as exc:
                 issues.append(f"{part.code} 变换后轮廓无效：{exc}")
                 continue
-            expanded = shape.buffer(self.kerf_um / 2)
-            placed_shapes[part.id], expanded_shapes[part.id] = shape, expanded
+            placed_shapes[part.id] = shape
             by_slab[slab.id].append(part.id)
             used_slabs.add(slab.id)
             boundary = polygon(slab.outline).buffer(-self.margin_um)
-            if not boundary.contains(expanded):
+            if not boundary.contains(shape):
                 issues.append(f"{part.code} 越界或未留足边部余量")
             for region in slab.restrictions:
-                if region.status == ApprovalStatus.CONFIRMED and expanded.intersects(polygon(region.outline).buffer(self.margin_um)):
+                if region.status == ApprovalStatus.CONFIRMED and shape.intersects(polygon(region.outline).buffer(self.margin_um)):
                     issues.append(f"{part.code} 进入已确认限制区 {region.kind}")
-        ids = list(placed_shapes)
-        for i, left in enumerate(ids):
-            for right in ids[i + 1:]:
-                if expanded_shapes[left].intersection(expanded_shapes[right]).area > 1:
-                    issues.append(f"零件 {all_parts[left].code} 与 {all_parts[right].code} 重叠或锯缝宽度不足")
+        # 碰撞只发生在同一张实物大板的坐标系内；不同大板的局部坐标即使巧合相同也互不相干。
+        for ids_on_slab in by_slab.values():
+            for i, left in enumerate(ids_on_slab):
+                for right in ids_on_slab[i + 1:]:
+                    if placed_shapes[left].intersection(placed_shapes[right]).area > 1:
+                        issues.append(f"零件 {all_parts[left].code} 与 {all_parts[right].code} 轮廓面积重叠")
         placements_by_part = {p.part_id: p for p in plan.placements}
         if effect.all_same_direction:
             rotations = {p.rotation_deg for p in plan.placements}
@@ -336,7 +359,9 @@ class PlanningService:
         part_area = sum(shape.area for shape in placed_shapes.values()) / 1_000_000
         slab_area = sum(polygon(all_slabs[s].outline).area for s in used_slabs) / 1_000_000
         usable_area = sum(self._usable(all_slabs[s]).area for s in used_slabs) / 1_000_000
-        kerf_mm2 = sum(shape.length / 1000 * (self.kerf_um / 1000) / 2 for shape in placed_shapes.values())
+        # 同一实物大板上的共边只切一次：先对轮廓边界做线并集去重，再乘锯片宽度。不同大板分开统计。
+        unique_cut_length_mm = sum(unary_union([placed_shapes[part_id].boundary for part_id in ids_on_slab]).length / 1000 for ids_on_slab in by_slab.values())
+        kerf_mm2 = unique_cut_length_mm * (self.kerf_um / 1000)
         tail = max(0.0, usable_area - part_area - kerf_mm2)
         metrics = Metrics(part_area_mm2=round(part_area, 2), slab_area_mm2=round(slab_area, 2), usable_area_mm2=round(usable_area, 2), gross_yield=round(part_area / slab_area, 4) if slab_area else 0, usable_yield=round(part_area / usable_area, 4) if usable_area else 0, estimated_kerf_mm2=round(kerf_mm2, 2), tail_mm2=round(tail, 2), used_slabs=len(used_slabs))
         scores = self._score(effect, all_slabs, placements_by_part, metrics)

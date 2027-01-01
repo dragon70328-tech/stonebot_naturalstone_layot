@@ -12,10 +12,16 @@ class Settings:
     ai_api_key: str = ""
     ai_model: str = ""
     ai_timeout_seconds: float = 45.0
+    codex_command: str = ""
+    codex_timeout_seconds: int = 600
 
     @property
     def ai_enabled(self) -> bool:
         return bool(self.ai_base_url and self.ai_api_key and self.ai_model)
+
+    @property
+    def codex_enabled(self) -> bool:
+        return True
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -26,5 +32,7 @@ class Settings:
             ai_api_key=os.getenv("NATURESTONE_AI_API_KEY", ""),
             ai_model=os.getenv("NATURESTONE_AI_MODEL", ""),
             ai_timeout_seconds=float(os.getenv("NATURESTONE_AI_TIMEOUT", "45")),
+            codex_command=os.getenv("NATURESTONE_CODEX_COMMAND", ""),
+            codex_timeout_seconds=int(os.getenv("NATURESTONE_CODEX_TIMEOUT", "600")),
         )
 

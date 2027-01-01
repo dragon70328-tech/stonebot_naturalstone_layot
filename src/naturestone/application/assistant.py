@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 from typing import Any
 
@@ -200,7 +201,18 @@ class AssistantService:
                 raise InvalidGeometry(f"无法渲染 PDF：{exc}") from exc
             media = "image/png"
         elif artifact.media_type.startswith("image/"):
-            image, media = source, artifact.media_type
+            if artifact.media_type == "image/tiff":
+                try:
+                    from PIL import Image
+
+                    with Image.open(io.BytesIO(source)) as source_image:
+                        converted = io.BytesIO()
+                        source_image.convert("RGB").save(converted, format="PNG")
+                        image, media = converted.getvalue(), "image/png"
+                except Exception as exc:
+                    raise InvalidGeometry(f"无法读取 TIFF 图像：{exc}") from exc
+            else:
+                image, media = source, artifact.media_type
         else:
             raise InvalidGeometry("视觉识图只接收 PDF 或图片；DXF 几何由确定性解析器读取")
         prompt = """你正在观察天然石材图纸或大板扫描。只返回 JSON：

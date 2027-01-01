@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import io
-import math
+import hashlib
 from pathlib import Path
 from typing import Literal
 
@@ -11,22 +10,28 @@ from ezdxf import DXFError
 
 from ..domain.errors import Conflict, InvalidGeometry, NotFound
 from ..domain.geometry import mm, normalize, polygon
+from ..domain.curve_ops import curved_geometry_polygon
 from ..domain.models import (
     ApprovalStatus,
     Artifact,
+    DrawingAuditReport,
     EvidenceRef,
     Finding,
     PartRevision,
     Point,
     VisualObservation,
+    utcnow,
 )
 from ..infrastructure.repository import ArtifactStore, Repository
+from .drawing_review import (
+    DEFAULT_PROFILE,
+    RULE_AREA,
+    RULE_CURVE,
+    RULE_OPEN,
+    DrawingAuditProfile,
+    audit_entities,
+)
 from .dxf_audit import flatten_entities
-
-
-RULE_CURVE = "geometry.unsupported-curve"
-RULE_OPEN = "geometry.open-contour"
-RULE_AREA = "geometry.invalid-outline"
 
 
 class ReviewService:
@@ -34,63 +39,105 @@ class ReviewService:
         self.repo = repo
         self.artifacts = artifacts
 
-    def save_original(self, project_id: str, filename: str, data: bytes, kind: Literal["drawing", "scan", "reference"]) -> Artifact:
+    @staticmethod
+    def _original_metadata(filename: str, data: bytes, kind: Literal["drawing", "scan", "reference"]) -> tuple[str, str]:
         if len(data) > 50 * 1024 * 1024:
             raise InvalidGeometry("文件超过 50 MB 限制")
-        digest, size = self.artifacts.put_bytes(data)
+        filename = Path(filename or "upload.bin").name
         ext = Path(filename).suffix.lower()
-        media = {".pdf": "application/pdf", ".dxf": "application/dxf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}.get(ext, "application/octet-stream")
+        media = {".pdf": "application/pdf", ".dxf": "application/dxf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".tif": "image/tiff", ".tiff": "image/tiff"}.get(ext, "application/octet-stream")
         if kind in {"scan", "reference"} and not media.startswith("image/"):
-            raise InvalidGeometry("扫描图和效果参考必须是 PNG 或 JPEG")
-        artifact = Artifact(project_id=project_id, kind=kind, filename=Path(filename).name, sha256=digest, media_type=media, size_bytes=size)
+            raise InvalidGeometry("扫描图和效果参考必须是 JPEG、PNG 或 TIFF")
+        return filename, media
+
+    def save_original(self, project_id: str, filename: str, data: bytes, kind: Literal["drawing", "scan", "reference"]) -> Artifact:
+        filename, media = self._original_metadata(filename, data, kind)
+        digest, size = self.artifacts.put_bytes(data)
+        artifact = Artifact(project_id=project_id, kind=kind, filename=filename, sha256=digest, media_type=media, size_bytes=size)
         self.repo.put("artifact", artifact)
         return artifact
 
-    def intake_dxf(self, project_id: str, artifact: Artifact) -> list[PartRevision]:
+    def _parse_dxf(self, project_id: str, artifact: Artifact, *, profile: DrawingAuditProfile | None = None) -> tuple[list[PartRevision], DrawingAuditReport]:
         if artifact.media_type != "application/dxf":
             raise InvalidGeometry("DXF 接收需要 .dxf 文件")
+        # 内容寻址原件保持只读。readfile 自动识别编码并统一换行，避免 CRLF 残留
+        # 在 310 等二进制组值的末尾，导致合法图纸被 unhexlify 误判。
         try:
-            doc = ezdxf.read(io.StringIO(self.artifacts.read(artifact.sha256).decode("utf-8", errors="strict")))
-        except (DXFError, UnicodeError) as exc:
+            doc = ezdxf.readfile(self.artifacts.path_for(artifact.sha256))
+        except (DXFError, UnicodeError, OSError) as exc:
             raise InvalidGeometry(f"无法读取 DXF：{exc}") from exc
-        parts: list[PartRevision] = []
-        ordinal = 0
         # CAD 常把真实轮廓放在匿名块或多层嵌套块中；先应用插入变换展开，
         # 否则只看到一个 INSERT，会把有零件的图纸误判为空图。
-        for entity in flatten_entities(doc.modelspace()):
-            kind = entity.dxftype()
-            layer = entity.dxf.layer
-            if kind in {"ARC", "CIRCLE", "ELLIPSE", "SPLINE"}:
-                ordinal += 1
-                finding = Finding(rule_id=RULE_CURVE, severity="error", title="暂不支持曲线轮廓", detail=f"{kind} 位于图层 {layer}，需要人工处理，系统不会近似成直边。", evidence=[EvidenceRef(kind="entity", artifact_id=artifact.id, entity_ref=str(entity.dxf.handle))])
-                part = PartRevision(project_id=project_id, source_document_id=artifact.id, code=f"U-{ordinal:03d}", name=f"待处理 {kind}", outline=[], input_digest=artifact.sha256, findings=[finding])
-                self.repo.put("part", part)
-                parts.append(part)
-                continue
-            if kind != "LWPOLYLINE" or layer.upper() not in {"OUTER", "PARTS", "0"}:
-                continue
-            ordinal += 1
-            points_raw = list(entity.get_points("xyb"))
-            findings: list[Finding] = []
-            if any(abs(p[2]) > 1e-8 for p in points_raw):
-                findings.append(Finding(rule_id=RULE_CURVE, severity="error", title="多段线含圆弧段", detail="首版只处理直边轮廓，未对 bulge 做折线近似。", evidence=[EvidenceRef(kind="entity", artifact_id=artifact.id, entity_ref=str(entity.dxf.handle))]))
-            if not entity.closed:
-                findings.append(Finding(rule_id=RULE_OPEN, severity="error", title="轮廓未闭合", detail="未闭合多段线未形成加工零件。", evidence=[EvidenceRef(kind="entity", artifact_id=artifact.id, entity_ref=str(entity.dxf.handle))]))
-            outline: list[Point] = []
-            if not findings:
-                try:
-                    outline = normalize([Point(x=mm(p[0]), y=mm(p[1])) for p in points_raw])
-                    polygon(outline)
-                except ValueError as exc:
-                    findings.append(Finding(rule_id=RULE_AREA, severity="error", title="轮廓几何无效", detail=str(exc), evidence=[EvidenceRef(kind="entity", artifact_id=artifact.id, entity_ref=str(entity.dxf.handle))]))
-            width = max((p.x for p in outline), default=0)
-            height = max((p.y for p in outline), default=0)
-            part = PartRevision(project_id=project_id, source_document_id=artifact.id, code=f"P-{ordinal:03d}", name=f"零件 {ordinal:03d} · {width/1000:.0f}×{height/1000:.0f}", outline=outline, input_digest=artifact.sha256, findings=findings)
-            self.repo.put("part", part)
-            parts.append(part)
+        try:
+            flattened = flatten_entities(doc.modelspace())
+        except ValueError as exc:
+            raise InvalidGeometry(f"无法展开图纸块参照：{exc}") from exc
+        parts, report = audit_entities(flattened, project_id=project_id, artifact_id=artifact.id, input_digest=artifact.sha256, profile=profile or DEFAULT_PROFILE)
         if not parts:
             raise InvalidGeometry("DXF 中没有找到 OUTER、PARTS 或 0 图层上的多段线")
+        return parts, report
+
+    def intake_dxf(self, project_id: str, artifact: Artifact, *, profile: DrawingAuditProfile | None = None) -> list[PartRevision]:
+        parts, report = self._parse_dxf(project_id, artifact, profile=profile)
+        records = [("part", part, project_id) for part in parts]
+        records.append(("audit_report", report, project_id))
+        self.repo.put_many(records)
         return parts
+
+    def _discard_unreferenced_blob(self, digest: str) -> None:
+        if any(item.sha256 == digest for item in self.repo.list("artifact", Artifact)):
+            return
+        path = self.artifacts.path_for(digest)
+        try:
+            path.unlink(missing_ok=True)
+            path.parent.rmdir()
+        except OSError:
+            pass
+
+    def upload_dxf(self, project_id: str, filename: str, data: bytes, *, profile: DrawingAuditProfile | None = None) -> tuple[Artifact, list[PartRevision], DrawingAuditReport]:
+        """接收 DXF；仅在解析成功后登记原件、零件和审图报告。
+
+        同一项目再次上传字节完全相同的图纸时返回已有结果，不累加候选。
+        """
+        filename, media = self._original_metadata(filename, data, "drawing")
+        if media != "application/dxf":
+            raise InvalidGeometry("DXF 上传需要 .dxf 文件")
+        digest = hashlib.sha256(data).hexdigest()
+        existing = [item for item in self.repo.list("artifact", Artifact, project_id=project_id) if item.kind == "drawing" and item.sha256 == digest]
+        if existing:
+            artifact = existing[0]
+            parts = sorted((part for part in self.repo.list("part", PartRevision, project_id=project_id) if part.source_document_id == artifact.id), key=lambda part: (part.code, part.id))
+            reports = [report for report in self.repo.list("audit_report", DrawingAuditReport, project_id=project_id) if report.artifact_id == artifact.id]
+            if parts and reports:
+                return artifact, parts, reports[-1]
+            # 兼容旧版本失败上传留下的孤立索引：只补齐缺失的派生记录。
+            parsed_parts, parsed_report = self._parse_dxf(project_id, artifact, profile=profile)
+            pending = []
+            if not parts:
+                parts = sorted(parsed_parts, key=lambda part: (part.code, part.id))
+                pending.extend(("part", part, project_id) for part in parts)
+            report = reports[-1] if reports else parsed_report
+            if not reports:
+                pending.append(("audit_report", report, project_id))
+            self.repo.put_many(pending)
+            return artifact, parts, report
+
+        blob = self.artifacts.path_for(digest)
+        blob_existed = blob.exists()
+        self.artifacts.put_bytes(data)
+        artifact = Artifact(project_id=project_id, kind="drawing", filename=filename, sha256=digest, media_type=media, size_bytes=len(data))
+        try:
+            parts, report = self._parse_dxf(project_id, artifact, profile=profile)
+            parts = sorted(parts, key=lambda part: (part.code, part.id))
+            records = [("artifact", artifact, project_id)]
+            records.extend(("part", part, project_id) for part in parts)
+            records.append(("audit_report", report, project_id))
+            self.repo.put_many(records)
+        except Exception:
+            if not blob_existed:
+                self._discard_unreferenced_blob(digest)
+            raise
+        return artifact, parts, report
 
     def intake_pdf(self, project_id: str, artifact: Artifact) -> list[VisualObservation]:
         try:
@@ -118,14 +165,36 @@ class ReviewService:
         self.repo.put("part", part)
         return part
 
+    def decide_audit_issue(self, report_id: str, issue_index: int, decision: Literal["confirmed", "dismissed", "resolved"], actor: str) -> DrawingAuditReport:
+        report = self.repo.get("audit_report", DrawingAuditReport, report_id)
+        if not report:
+            raise NotFound("未找到审图报告")
+        if issue_index < 0 or issue_index >= len(report.issues):
+            raise NotFound("未找到图纸级审图问题")
+        issue = dict(report.issues[issue_index])
+        issue.update({"status": decision, "decided_by": actor, "decided_at": utcnow().isoformat()})
+        report.issues[issue_index] = issue
+        self.repo.put("audit_report", report, project_id=report.project_id)
+        return report
+
     def confirm_part(self, part_id: str, actor: str) -> PartRevision:
         part = self._part(part_id)
         if part.status == ApprovalStatus.CONFIRMED:
             return part
+        reports = [report for report in self.repo.list("audit_report", DrawingAuditReport, project_id=part.project_id) if report.artifact_id == part.source_document_id]
+        drawing_errors = [issue for issue in (reports[-1].issues if reports else []) if issue.get("severity") == "error" and issue.get("status", "proposed") not in {"resolved", "dismissed"}]
+        if drawing_errors:
+            raise Conflict("图纸级审图存在未解决错误，不能确认零件", details={"issues": [issue.get("rule_id") for issue in drawing_errors]})
         errors = [f for f in part.findings if f.severity == "error" and f.status != "resolved"]
-        if errors or not part.outline:
+        if errors or not (part.outline or part.curved_geometry):
             raise Conflict("存在未解决的错误，不能确认零件", details={"findings": [f.id for f in errors]})
-        polygon(part.outline)
+        if part.outline:
+            polygon(part.outline)
+        else:
+            try:
+                curved_geometry_polygon(part.curved_geometry, chord_tolerance_um=10.0)
+            except ValueError as exc:
+                raise Conflict(f"曲线零件几何无效：{exc}") from exc
         part.status = ApprovalStatus.CONFIRMED
         part.confirmed_by = actor
         self.repo.put("part", part)

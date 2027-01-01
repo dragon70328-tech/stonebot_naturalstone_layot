@@ -1,0 +1,20 @@
+{
+  "profile_id": "naturestone-straight-outline",
+  "version": "2026-12-27.1",
+  "allowed_layers": ["OUTER", "PARTS", "0"],
+  "excluded_layers": [],
+  "excluded_linetypes": ["DASH", "DASHED", "HIDDEN", "PHANTOM"],
+  "closed_tolerance_mm": 0.01,
+  "line_chain_tolerance_mm": 0.01,
+  "small_area_mm2": 100.0,
+  "duplicate_iou": 0.98,
+  "overlap_area_mm2": 1.0,
+  "expected_part_count": null,
+  "label_layers": ["TEXT", "NUMBER", "LABEL", "编号"],
+  "label_pattern": null,
+  "number_fallback_radius_mm": 0.0,
+  "material_pattern": null,
+  "material_aliases": [],
+  "allowed_material_groups": [],
+  "ignored_rules": []
+}
